@@ -17,6 +17,7 @@ in as callables by server.py, so the logic is testable without Cubase.
 from __future__ import annotations
 
 import json
+import os
 import random
 import secrets
 import threading
@@ -24,6 +25,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
+
+# size of the pieces the panel downloads a clip in (bytes)
+CLIP_CHUNK = int(os.environ.get("NEOCP_AB_CHUNK", "98304") or 98304)
 
 
 class ABSession:
@@ -39,6 +43,7 @@ class ABSession:
         # "audio": A and B were recorded; the panel plays both clips in sync and switching is instant, local to
         # the browser. Cubase is left as it was (A) until the decision. "live": switching writes to Cubase.
         self.clips = clips or {}
+        self.files: Dict[str, str] = {}  # where the recorded clips were also saved as .wav (set by ab_prepare)
         self.mode = "audio" if self.clips else "live"
         self.clip_gain_db = clip_gain_db or {"A": 0.0, "B": 0.0}
         self.side = "A"  # both modes start from the original state; B is applied only when chosen
@@ -107,6 +112,9 @@ class ABSession:
             # gains the panel applies to each clip (level matching), keyed the way the panel names them
             out["clip_gain_db"] = ({k: self.clip_gain_db[v] for k, v in self.blind_map.items()} if hide
                                    else dict(self.clip_gain_db))
+        if self.files:
+            out["files"] = ({k: self.files[v] for k, v in self.blind_map.items() if v in self.files} if hide
+                            else dict(self.files))
         if self.blind and self.decision:
             out["blind_reveal"] = {k: v for k, v in self.blind_map.items()}
         return out
@@ -175,9 +183,22 @@ let ctx=null,gains={},bufs={},srcs=[],playing=false,cur=null,loaded=false;
 const db=x=>Math.pow(10,(x||0)/20);
 let loading=null;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-function showErr(e){const d=document.getElementById('err');d.textContent='Error: '+(e&&e.message?e.message:e);d.style.display='block'}
-async function getClip(n){let last=null;for(let i=0;i<3;i++){try{const r=await fetch(base+'/clip/'+n,{cache:'no-store'});
-if(!r.ok)throw new Error('clip '+n+': HTTP '+r.status);return await ctx.decodeAudioData(await r.arrayBuffer())}catch(e){last=e;await sleep(300+i*200)}}throw last}
+function showErr(e){const d=document.getElementById('err');let t='Error: '+(e&&e.message?e.message:e);if(st&&st.files)t+=' · Los clips también están guardados como archivos: '+Object.values(st.files).join(' , ');d.textContent=t;d.style.display='block'}
+// Each piece is a SMALL request like /state (which always works): a 1.7 MB body held back or cut by a local
+// antivirus/web shield made the single big download fail. Every attempt has a 5 s timeout, up to 5 attempts,
+// and the received length is checked before decoding.
+async function fetchPart(url,want,label){let last=null;for(let i=1;i<=5;i++){const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),5000);
+try{setStatus('Cargando audio… '+label+(i>1?' (intento '+i+'/5)':''));const r=await fetch(url,{cache:'no-store',signal:ac.signal});
+if(!r.ok)throw new Error('HTTP '+r.status);const buf=await r.arrayBuffer();
+if(want!=null&&buf.byteLength!==want)throw new Error('recibidos '+buf.byteLength+' de '+want+' bytes');clearTimeout(tm);return buf}
+catch(e){clearTimeout(tm);last=e;await sleep(250*i)}}throw new Error(label+': '+(last&&last.message?last.message:last))}
+function setStatus(t){document.getElementById('play').textContent=t}
+async function getClip(n){const meta=JSON.parse(new TextDecoder().decode(await fetchPart(base+'/clip/'+n+'/meta',null,'clip '+n)));
+const out=new Uint8Array(meta.size);let next=0,done=0;
+async function worker(){while(next<meta.parts){const k=next++;const want=(k<meta.parts-1)?meta.chunk:meta.size-meta.chunk*(meta.parts-1);
+const buf=await fetchPart(base+'/clip/'+n+'/'+k,want,'clip '+n+' '+(done+1)+'/'+meta.parts);out.set(new Uint8Array(buf),k*meta.chunk);done++}}
+await Promise.all([worker(),worker(),worker()]);
+return await ctx.decodeAudioData(out.buffer)}
 // `loaded` only becomes true when BOTH clips are decoded; a failed attempt can be retried by pressing Play again
 function loadClips(){if(loaded)return Promise.resolve();if(loading)return loading;
 loading=(async()=>{if(!ctx)ctx=new (window.AudioContext||window.webkitAudioContext)();
@@ -185,14 +206,14 @@ const names=(st.blind&&!st.decision)?['1','2']:['A','B'];const nb={},ng={};
 for(const n of names){nb[n]=await getClip(n);const g=ctx.createGain();g.gain.value=0;g.connect(ctx.destination);ng[n]=g}
 bufs=nb;gains=ng;loaded=true;
 document.getElementById('pinfo').textContent='Bucle de '+bufs[names[0]].duration.toFixed(1)+' s · mismo pasaje grabado con cada versión';
-document.getElementById('err').style.display='none'})();
+document.getElementById('err').style.display='none';document.getElementById('play').textContent='▶ Reproducir'})();
 loading.catch(()=>{}).then(()=>{loading=null});return loading}
 function hear(n){cur=n;if(!ctx)return;const t=ctx.currentTime;for(const k in gains){const v=(k===n)?db((st.clip_gain_db||{})[k]):0;
 gains[k].gain.cancelScheduledValues(t);gains[k].gain.setTargetAtTime(v,t,0.008)}}
 let beat=null;const ping=on=>{try{fetch(base+'/playing?on='+(on?1:0),{method:'POST'})}catch(e){}};
 function startPlay(){stopPlay();const t=ctx.currentTime+0.05;srcs=[];for(const k in bufs){const s=ctx.createBufferSource();s.buffer=bufs[k];s.loop=true;s.connect(gains[k]);s.start(t);srcs.push(s)}playing=true;hear(cur||Object.keys(bufs)[0]);document.getElementById('play').textContent='■ Parar';ping(true);beat=setInterval(()=>ping(true),1500)}
 function stopPlay(){for(const s of srcs)try{s.stop()}catch(e){};srcs=[];if(beat){clearInterval(beat);beat=null;ping(false)}playing=false;document.getElementById('play').textContent='▶ Reproducir'}
-let starting=false;document.getElementById('play').onclick=async()=>{if(starting)return;starting=true;try{await loadClips();await ctx.resume();playing?stopPlay():startPlay()}catch(e){showErr(e)}finally{starting=false}};
+let starting=false;document.getElementById('play').onclick=async()=>{if(starting)return;starting=true;try{await loadClips();await ctx.resume();playing?stopPlay():startPlay()}catch(e){showErr(e);document.getElementById('play').textContent=playing?'■ Parar':'▶ Reintentar'}finally{starting=false}};
 addEventListener('pagehide',()=>{if(playing)stopPlay()});
 async function call(p){if(st&&st.mode==='audio'&&!st.decision){const m=p.match(/side=(\\w)/);
  if(p.startsWith('/switch')&&m){hear(m[1]);st.side=m[1];draw()}else if(p==='/toggle'){const ks=Object.keys(bufs);if(ks.length){const n=(cur===ks[0])?ks[1]:ks[0];hear(n);st.side=n;draw()}}}
@@ -250,8 +271,9 @@ class Panel:
                 self.send_header("Connection", "close")
                 self.end_headers()
                 try:
-                    self.wfile.write(body)
-                    self.wfile.flush()
+                    for i in range(0, len(body), 65536):  # 64 KB at a time, flushed
+                        self.wfile.write(body[i:i + 65536])
+                        self.wfile.flush()
                 except (ConnectionError, OSError):  # the tab went away mid-download: nothing to do
                     pass
                 self.close_connection = True
@@ -273,6 +295,15 @@ class Panel:
                     data = s.clip(parts[2])
                     if data is None:
                         return self._send(404, b'{"error":"no clip"}')
+                    if len(parts) > 3:  # /clip/<n>/meta  or  /clip/<n>/<k>: small pieces, each like a /state request
+                        size, chunk = len(data), CLIP_CHUNK
+                        n_parts = max(1, -(-size // chunk))
+                        if parts[3] == "meta":
+                            return self._send(200, json.dumps({"size": size, "chunk": chunk, "parts": n_parts}).encode())
+                        if not parts[3].isdigit() or int(parts[3]) >= n_parts:
+                            return self._send(404, b'{"error":"no such part"}')
+                        k = int(parts[3])
+                        return self._send(200, data[k * chunk:(k + 1) * chunk], "application/octet-stream")
                     return self._send(200, data, "audio/wav")
                 if s is None:
                     return self._send(200, json.dumps({"label": "No hay ninguna comparación abierta", "side": None,

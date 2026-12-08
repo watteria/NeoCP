@@ -157,6 +157,9 @@ def test_ab_audio_mode_records_clips_and_matches_in_the_player(abb, monkeypatch)
     assert r["clip_gain_db"]["B"] == pytest.approx(-6.0, abs=0.1) and r["clip_gain_db"]["A"] == 0.0
     clip = urllib.request.urlopen(r["panel"] + "clip/B").read()
     assert clip[:4] == b"RIFF" and len(clip) > 100000
+    import os
+    assert set(r["files"]) == {"A", "B"} and all(os.path.isfile(f) for f in r["files"].values())  # also saved as .wav
+    assert open(r["files"]["B"], "rb").read() == clip
     call(S.ab_switch, "B")
     assert _gain() == pytest.approx(0.5, abs=1e-3)  # switching plays the clips, it does not touch Cubase
     call(S.ab_finish, keep="B")
@@ -172,6 +175,7 @@ def test_ab_audio_blind_clip_names(abb, monkeypatch):
         urllib.request.urlopen(r["panel"] + "clip/B")  # the URL must not reveal which one is the change
     assert urllib.request.urlopen(r["panel"] + "clip/1").read()[:4] == b"RIFF"
     assert set(r["clip_gain_db"]) == {"1", "2"}
+    assert set(r["files"]) == {"1", "2"} and all("A_" not in f and "B_" not in f.split("/")[-1][:2] for f in r["files"].values())
     call(S.ab_finish, keep="A")
 
 
@@ -239,3 +243,58 @@ def test_panel_page_never_fails_silently():
     # `loaded` is set only after both clips are decoded, not at the start of loadClips
     body = page[page.index("function loadClips"):page.index("function hear")]
     assert body.index("loaded=true") > body.index("await getClip")
+
+
+def _panel_with_clips(size=1_764_044):
+    import numpy as np
+    holder = {"s": AB.ABSession("clips", _params(), lambda p, side: None)}
+    n = size // 4
+    rng = np.random.default_rng(1)
+    wav = AB.wav_bytes((rng.standard_normal((n, 2)) * 0.1).astype("float32"), 44100)
+    holder["s"].clips = {"A": wav, "B": wav[::-1] if False else wav}
+    return holder, AB.Panel(lambda: holder["s"]), wav
+
+
+def test_clip_pieces_reassemble_to_exactly_content_length():
+    holder, panel, wav = _panel_with_clips()
+    try:
+        meta = json.loads(urllib.request.urlopen(panel.url + "clip/A/meta").read())
+        assert meta["size"] == len(wav) and meta["parts"] == -(-len(wav) // meta["chunk"])
+        got = b"".join(urllib.request.urlopen(f"{panel.url}clip/A/{k}").read() for k in range(meta["parts"]))
+        assert got == wav
+        assert len(urllib.request.urlopen(panel.url + "clip/B/0").read()) == meta["chunk"]
+        with pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(f"{panel.url}clip/A/{meta['parts']}")
+    finally:
+        panel.close()
+
+
+def test_whole_clip_size_matches_content_length_serial_and_parallel():
+    import threading
+    holder, panel, wav = _panel_with_clips()
+    bad = []
+
+    def get(n):
+        try:
+            r = urllib.request.urlopen(panel.url + "clip/" + n, timeout=10)
+            body = r.read()
+            if len(body) != int(r.headers["Content-Length"]) or body != wav:
+                bad.append(n)
+        except Exception as e:  # noqa: BLE001
+            bad.append(str(e))
+
+    try:
+        for i in range(30):
+            get("AB"[i % 2])
+        ts = [threading.Thread(target=get, args=("AB"[i % 2],)) for i in range(30)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+    finally:
+        panel.close()
+    assert bad == []
+
+
+def test_panel_page_downloads_in_timed_checked_pieces():
+    page = AB._PAGE
+    for needle in ("AbortController", "5000", "intento", "Cargando audio", "recibidos", "/meta"):
+        assert needle in page, needle

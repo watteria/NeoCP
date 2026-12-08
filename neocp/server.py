@@ -1845,6 +1845,14 @@ def _reread(b: CubaseBridge, root: str, object_id: int, tag: int, res: Dict[str,
 def _write_gap(res: Dict[str, Any], value: Optional[float], display: Optional[str], plain: bool) -> Optional[str]:
     """Describe how a written parameter differs from what was asked, or None when it matches."""
     got_v, got_d, units = res.get("value"), res.get("display"), res.get("units")
+    if display is not None and _num(display) is None:
+        # a word, not a number ('In', 'Out', 'Activo'): a discrete switch. Compare the text Cubase shows now
+        want = re.sub(r"[\W_]+", "", str(display)).lower()
+        got = re.sub(r"[\W_]+", "", str(got_d or "")).lower()
+        if want and got and not (got.startswith(want) or want.startswith(got)):
+            return (f"asked for '{display}', Cubase shows '{str(got_d).strip()}': no discrete value of this control "
+                    "matches that text (write value=0/1 instead, or read the exact display with get_object_parameters)")
+        return None
     if display is not None or plain:
         target = _num(display) if display is not None else (None if value is None else float(value))
         got = _num(got_d, units)
@@ -3676,6 +3684,17 @@ def ab_prepare(changes: List[Dict[str, Any]], label: str = "", mode: str = "audi
     sess = AB.ABSession(label or ", ".join(p_["label"] for p_ in params[:2]), params, apply, blind=blind,
                         clips=clips or None, clip_gain_db=clip_gain)
     sess.level = level
+    if clips:  # keep the recordings as files too: they open in any player even if the panel cannot download them
+        try:
+            d = _export_dir() / "ab_clips"
+            d.mkdir(parents=True, exist_ok=True)
+            for side, data in clips.items():
+                label = {v: k for k, v in sess.blind_map.items()}[side] if blind else side
+                f = d / f"{label}_{sess.id}.wav"
+                f.write_bytes(data)
+                sess.files[side] = str(f)
+        except OSError as e:
+            warnings.append(f"could not save the clips as files ({e})")
     _ab["session"] = sess
     panel = _ab_panel(b)
     opened = False

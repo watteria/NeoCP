@@ -312,3 +312,12 @@ def test_health_explains_connected_false_before_the_handshake(mock_bridge):
     assert h["state"] == "needs_handshake" and "handshake" in h["advice"]
     mock_bridge.connected = True
     assert mock_bridge.health(probe=True)["state"] == "ready"
+
+
+def test_discrete_switch_display_that_matches_nothing_warns():
+    from neocp import server as SV
+    # Cubase echoed "Out" after being asked for "In": nothing was written
+    assert "Cubase shows 'Out'" in SV._write_gap({"value": 0.0, "display": "Out "}, None, "In", False)
+    assert SV._write_gap({"value": 1.0, "display": "In"}, None, "in", False) is None
+    assert SV._write_gap({"value": 1.0, "display": "Activo"}, None, "Activ.", False) is None  # 'Activ.' vs 'Activo'
+    assert SV._write_gap({"value": 0.5, "display": "-3.0"}, None, "-3", False) is None  # numbers still use the numeric path

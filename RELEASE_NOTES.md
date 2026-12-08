@@ -24,6 +24,11 @@ Resumen: NeoCP ahora **se diagnostica solo** (`neocp doctor`), **sabe qué pista
 * **`get_chain`** da `active` por plugin (apagado con su botón ≠ bypass) y **`project_state_check`** avisa de plugins apagados en los buses master.
 * **`bridge_health`**: `connected=false` justo tras arrancar el servidor significa «sin handshake todavía», no «Cubase caído»; ahora lo explica (`handshake_done`, `state`).
 
+### Panel A/B: descarga robusta de los clips
+* El servidor sirvió bien los clips en todas las pruebas sin navegador (100 descargas seguidas y 100 en paralelo, con sondeo en paralelo, 0 errores); el fallo que se vio en el navegador (≈19 s y corte) apunta a algo entre el navegador y el servidor (por ejemplo un antivirus con escudo web). Por eso el panel **ya no depende de una descarga grande**: baja cada clip en **trozos de 96 KB**, con **tiempo límite de 5 s por intento**, **hasta 5 intentos**, comprobación del tamaño recibido y texto «Cargando audio… (intento 2/5)» en el botón. Los clips se precargan al abrir el panel.
+* `ab_prepare` guarda siempre los dos clips como `A_<id>.wav` y `B_<id>.wav` (en modo ciego `1_` y `2_`) en la carpeta `ab_clips` de los resultados y devuelve las rutas en `files`; si el panel falla, el error las muestra.
+* `set_object_parameter` con `display` de texto sobre un interruptor (`In`, `Out`, `Activo`…) avisa en `warnings` cuando Cubase no muestra ese valor, en vez de callar.
+
 ### Comandos de Cubase: una sola ejecución
 * `transport next_marker` / `previous_marker` (y cualquier comando de Cubase) saltaban **a veces dos marcadores** en vez de uno. Comprobado en un proyecto real con 14 marcadores: tres pulsaciones cayeron en los compases 23, 31 y 47, saltándose el 7 y el 39. Los comandos se mandaban por NRPN, que llega en dos tramos (0 → 0,99 → 1), y Cubase podía ejecutarlos con los dos. Ahora todos los comandos van por la petición `cmd` del script, que los activa una sola vez.
 
