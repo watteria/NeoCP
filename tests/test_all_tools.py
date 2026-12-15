@@ -90,7 +90,7 @@ def args_for(name, wav):
         "performance_probe": {}, "project_state_check": {}, "list_plugin_slots": {"track": 0},
         "journal_history": {}, "undo": {}, "mix_snapshot": {"name": "all_tools"}, "list_mix_snapshots": {},
         "compare_mix_snapshots": {"a": "all_tools"}, "restore_snapshot": {"name": "all_tools"},
-        "session_summary": {}, "learn_parameter_scale": {"object_id": 7, "tag": 4300, "unit": "db", "save": False},
+        "session_summary": {}, "pan_overview": {}, "learn_parameter_scale": {"object_id": 7, "tag": 4300, "unit": "db", "save": False},
         "ab_prepare": {"changes": [{"object": 7, "tag": 4300, "value": 0.6}], "level_match": False, "open_panel": False},
         "ab_switch": {"side": "A"}, "ab_finish": {"keep": "A"}, "ab_status": {},
         "analyze_vocal_consistency": {"channel": "Compressor", "start_bar": 1, "seconds": 0.2},
