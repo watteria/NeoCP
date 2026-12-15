@@ -499,9 +499,17 @@ class CubaseBridge:
     def move_bank(self, pages: int) -> int:
         """Reset the bank and step forward page by page, verifying with the host that it really moved.
         Returns the number of pages actually moved (stops at the last page)."""
+        was_away = self.bank_offset != 0
+        sig0 = self._bank_signature() if was_away else None
         self.action("bank_reset")
         time.sleep(0.15)
-        if pages > 0:
+        if was_away:
+            # the reset only counts once Cubase has really sent the first page: reading right away returned the
+            # PREVIOUS page's tracks labelled as page 0 (every index and pan was then wrong)
+            end = time.time() + 2.5
+            while time.time() < end and self._bank_signature() == sig0:
+                time.sleep(0.1)
+        if pages > 0 or was_away:
             # let the titles of the reset page arrive BEFORE taking the reference signature: otherwise the late
             # titles of the reset are taken for the result of the first "next" and the bank ends one page behind
             self.settle_bank(1.2)
