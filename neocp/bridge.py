@@ -481,7 +481,10 @@ class CubaseBridge:
 
     def bank_channels(self) -> List[Dict[str, Any]]:
         out = []
+        total = getattr(self, "_order_len", None)
         for i in range(self.bank_size):
+            if total is not None and self.bank_offset + i >= total:
+                break  # past the last real channel: the mirror keeps the stale titles of an earlier page there
             o = self.objects.get(f"ch{i}") or {}
             title = self.channel_title(f"ch{i}")
             if not title:
@@ -496,9 +499,101 @@ class CubaseBridge:
         except CubaseError:
             return tuple((self.objects.get(f"ch{i}") or {}).get("title") for i in range(self.bank_size))
 
+    @staticmethod
+    def _bank_key(text: Any) -> str:
+        return " ".join(str(text or "").split()).casefold()
+
+    def _channel_order(self, refresh: bool = False) -> List[str]:
+        """Normalized titles of the mixer channels in Cubase's own order (DirectAccess, no Master), cached 30 s.
+        Empty when it cannot be read."""
+        ent = getattr(self, "_order_cache", None)
+        if ent and not refresh and time.time() - ent[0] < 30:
+            return ent[1]
+        rows: List[str] = []
+        seen = set()
+        off = 0
+        try:
+            while True:
+                r = self.request("da_channels", root="mixconsole", offset=off, limit=40, tags=[1027], timeout=15)
+                chans = r.get("channels", [])
+                for c in chans:
+                    key = c.get("id") if c.get("id") is not None else c.get("uid")
+                    if key is not None and key in seen:
+                        continue  # the pages can overlap
+                    if key is not None:
+                        seen.add(key)
+                    if "output" in str(c.get("type") or "").lower():
+                        continue
+                    rows.append(self._bank_key(c.get("title")))
+                if not r.get("more") or not chans:
+                    break
+                off = r["next_offset"]
+        except Exception:
+            rows = []
+        self._order_cache = (time.time(), rows)
+        self._order_len = len(rows) or None
+        return rows
+
+    def locate_bank(self, expected: Optional[int] = None) -> Optional[int]:
+        """Absolute index of the first mirrored slot, found by matching the mirrored titles against Cubase's own
+        channel order (counting 'next' presses was not reliable: pages were skipped). None when it can't be told."""
+        for attempt in (0, 1):
+            order = self._channel_order(refresh=bool(attempt))
+            if not order:
+                return None
+            titles = [self._bank_key(self.channel_title(f"ch{i}")) for i in range(self.bank_size)]
+            if not any(titles):
+                return None
+            best: List[Tuple[int, int]] = []
+            for k in range(len(order)):
+                n, ok = 0, True
+                for i, t in enumerate(titles):
+                    j = k + i
+                    if j >= len(order):
+                        break  # the rest are slots past the last channel
+                    if not t:
+                        continue
+                    if t != order[j]:
+                        ok = False
+                        break
+                    n += 1
+                if ok and n:
+                    best.append((n, k))
+            if best:
+                top = max(n for n, _ in best)
+                cands = [k for n, k in best if n == top]
+                if expected is None:
+                    return cands[0]
+                return min(cands, key=lambda k: abs(k - expected))
+        return None
+
     def move_bank(self, pages: int) -> int:
-        """Reset the bank and step forward page by page, verifying with the host that it really moved.
+        """Reset the bank and step forward page by page, verifying with the host that it really moved, then check
+        the page by its track names (Cubase sometimes skips a page or the mirror still shows the previous one).
         Returns the number of pages actually moved (stops at the last page)."""
+        moved = self._walk_bank(pages)
+        target = moved * self.bank_size
+        if moved < pages:
+            self._locate_and_set(target)
+            return moved
+        for _ in range(4):
+            k = self.locate_bank(expected=target)
+            if k is None or k == target:
+                break
+            if k < target:
+                self.action("bank_next")
+                time.sleep(0.3)
+                self.settle_bank(1.5)
+            else:
+                moved = self._walk_bank(pages)
+        self._locate_and_set(target)
+        return self.bank_offset // self.bank_size
+
+    def _locate_and_set(self, fallback: int) -> None:
+        k = self.locate_bank(expected=fallback)
+        self.bank_offset = fallback if k is None else k
+
+    def _walk_bank(self, pages: int) -> int:
         was_away = self.bank_offset != 0
         sig0 = self._bank_signature() if was_away else None
         self.action("bank_reset")
@@ -556,6 +651,9 @@ class CubaseBridge:
         moved = self.move_bank(pages)
         if moved < pages:
             raise CubaseError(f"there is no track with index {index} (project has fewer channels)")
+        if not self.bank_offset <= index < self.bank_offset + self.bank_size:
+            raise CubaseError(f"could not bring track {index} into the mirrored bank (it shows tracks "
+                              f"{self.bank_offset}-{self.bank_offset + self.bank_size - 1}); try bank reset and repeat")
         return index - self.bank_offset
 
     def track_prefix(self, index: int) -> str:
