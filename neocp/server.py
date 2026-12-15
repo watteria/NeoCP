@@ -1437,6 +1437,15 @@ def pan_overview(group: Optional[str] = None, names: Optional[List[str]] = None,
         if b.bank_offset // size != view_page:
             b.move_bank(view_page)
     out: Dict[str, Any] = {"count": len(rows), "complete": complete, "rows": rows}
+    seen_names: Dict[str, List[int]] = {}
+    for r_ in rows:
+        seen_names.setdefault(_norm_name(r_["name"]), []).append(r_["index"])
+    dups = {k: v for k, v in seen_names.items() if len(v) > 1}
+    if dups:
+        out["duplicate_names"] = {k: v for k, v in list(dups.items())[:20]}
+        out["warnings"] = [("Several tracks share the same name" + (" and the group filter works by name, so copies that are NOT "
+                            "routed to the group may be listed too" if group else "") + ": check `duplicate_names` (name -> "
+                            "indexes) and use the index to tell them apart.")]
     if canon:
         out["group"] = canon
         out["group_members"] = len(members or ())

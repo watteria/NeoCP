@@ -211,3 +211,12 @@ def test_write_automation_dry_run_says_which_channel(mixer):
     r = json.loads(S.write_automation(track="agogo", target="pan", start_bar=1, bars=2, shape="ramp",
                                       start=-1.0, end=1.0, dry_run=True))
     assert r["channel"] == "AGOGO" and r["channel_index"] == 2 and r["writes_to"].endswith(".pan") and r["preview"]
+
+
+def test_pan_overview_warns_about_repeated_names(mixer):
+    mixer.pages[1][0] = "BONGOS"  # a copy of BONGOS on the second page
+    mixer.pan["BONGOS"] = 0.275
+    r = json.loads(S.pan_overview())
+    assert r["duplicate_names"] == {"bongos": [0, 3]}
+    assert "share the same name" in r["warnings"][0]
+    assert "duplicate_names" not in json.loads(S.pan_overview(names=["agogo"]))

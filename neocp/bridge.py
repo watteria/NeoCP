@@ -501,6 +501,10 @@ class CubaseBridge:
         Returns the number of pages actually moved (stops at the last page)."""
         self.action("bank_reset")
         time.sleep(0.15)
+        if pages > 0:
+            # let the titles of the reset page arrive BEFORE taking the reference signature: otherwise the late
+            # titles of the reset are taken for the result of the first "next" and the bank ends one page behind
+            self.settle_bank(1.2)
         moved = 0
         for _ in range(max(0, pages)):
             before = self._bank_signature()
@@ -515,6 +519,8 @@ class CubaseBridge:
             if not changed:
                 break
             moved += 1
+            if moved < pages:
+                self.settle_bank(1.0)
         self.bank_offset = moved * self.bank_size
         self.settle_bank()
         return moved
