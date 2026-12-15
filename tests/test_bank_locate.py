@@ -102,3 +102,18 @@ def test_without_da_channels_it_keeps_the_old_behaviour():
     b.request = lambda cmd, **kw: (_ for _ in ()).throw(CubaseError("no da"))
     assert b.locate_bank() is None
     assert b.move_bank(1) == 1 and b.bank_offset == 32
+
+
+def test_step_bank_reports_the_real_offset_even_if_cubase_skips_a_page():
+    b = FakeBank()
+    b.move_bank(0)
+    assert b.step_bank() == 32
+    b.skip_next = True
+    assert b.step_bank() is None or b.bank_offset == 64  # 64 is the last page here: the jump lands on it
+    assert b.channel_title("ch0") == NAMES[b.bank_offset]
+
+
+def test_step_bank_returns_none_at_the_last_page():
+    b = FakeBank()
+    b.move_bank(2)
+    assert b.step_bank() is None

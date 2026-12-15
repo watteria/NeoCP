@@ -581,9 +581,9 @@ class CubaseBridge:
             if k is None or k == target:
                 break
             if k < target:
-                self.action("bank_next")
-                time.sleep(0.3)
-                self.settle_bank(1.5)
+                self.step_bank()
+                if self.bank_offset == target:
+                    break
             else:
                 moved = self._walk_bank(pages)
         self._locate_and_set(target)
@@ -625,21 +625,47 @@ class CubaseBridge:
             if moved < pages:
                 self.settle_bank(1.0)
         self.bank_offset = moved * self.bank_size
-        self.settle_bank()
+        self.settle_bank(2.5, stable=5)
         return moved
 
-    def settle_bank(self, timeout: float = 1.5) -> bool:
-        """Wait until the mirrored track names stop changing: right after a bank move Cubase still sends the
-        titles of the page, and reading too early returns the PREVIOUS page's names."""
+    def settle_bank(self, timeout: float = 1.5, stable: int = 2) -> bool:
+        """Wait until the mirrored track names stop changing (`stable` equal readings in a row): right after a
+        bank move Cubase still sends the titles of the page, and reading too early returns the PREVIOUS page's
+        names."""
         end = time.time() + timeout
         prev = None
+        same = 1
         while time.time() < end:
             sig = tuple(self.channel_title(f"ch{i}") for i in range(self.bank_size))
             if sig == prev:
-                return True
+                same += 1
+                if same >= stable:
+                    return True
+            else:
+                same = 1
             prev = sig
             time.sleep(0.12)
         return False
+
+    def step_bank(self) -> Optional[int]:
+        """One page forward (much cheaper than move_bank), verified by names. Returns the new real offset, or
+        None when the bank did not move (last page)."""
+        before = self._bank_signature()
+        self.action("bank_next")
+        end = time.time() + 1.5
+        changed = False
+        while time.time() < end:
+            time.sleep(0.1)
+            if self._bank_signature() != before:
+                changed = True
+                break
+        if not changed:
+            return None
+        self.settle_bank(2.5, stable=5)
+        guess = self.bank_offset + self.bank_size
+        k = self.locate_bank(expected=guess)
+        self.bank_offset = guess if k is None else k
+        return self.bank_offset
 
     def ensure_track_in_bank(self, index: int) -> int:
         """Make sure absolute track ``index`` is mirrored; return its bank slot."""

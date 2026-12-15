@@ -49,6 +49,12 @@ class FakeMixer(CubaseBridge):
         self.bank_offset = moved * 3
         return moved
 
+    def step_bank(self):
+        if self.bank_offset // 3 + 1 >= len(self.pages):
+            return None
+        self.bank_offset += 3
+        return self.bank_offset
+
     def select_track(self, index, wait=1.0):
         name = self.pages[index // 3][index % 3]
         if self.select_works:

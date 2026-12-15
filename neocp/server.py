@@ -1386,7 +1386,7 @@ def _group_members(b: CubaseBridge, group: str) -> Tuple[Optional[str], set]:
 
 @tool
 def pan_overview(group: Optional[str] = None, names: Optional[List[str]] = None, start_page: int = 0,
-                 max_seconds: float = 100.0) -> Dict[str, Any]:
+                 max_seconds: float = 70.0) -> Dict[str, Any]:
     """Pan of MANY tracks at once: one row per track with name, normalized value, label (C / L45 / R58) and
     Cubase's own text. Cubase only exposes the pan through its 32-track mirror, so this walks the pages of the
     mirror (the bank is put back where it was). group = only the channels routed to that group (recursively,
@@ -1395,7 +1395,7 @@ def pan_overview(group: Optional[str] = None, names: Optional[List[str]] = None,
     repeated. Reading only."""
     b = bridge()
     size = b.bank_size
-    max_seconds = max(10.0, min(float(max_seconds), 110.0))
+    max_seconds = max(10.0, min(float(max_seconds), 100.0))
     canon, members = (None, None)
     if group:
         canon, members = _group_members(b, group)
@@ -1406,10 +1406,23 @@ def pan_overview(group: Optional[str] = None, names: Optional[List[str]] = None,
     pg = max(0, int(start_page))
     per_page = 0.0
     complete = True
+    done_idx: set = set()
     try:
+        first = True
         while True:
             t_page = time.time()
-            if b.move_bank(pg) < pg or not b.bank_channels():
+            if first:
+                if b.move_bank(pg) < pg:
+                    break
+            else:
+                # one "next" per page (verified by track names); a full walk only if it did not land where expected
+                k = b.step_bank()
+                if k is None:
+                    break
+                if k != pg * size and b.move_bank(pg) < pg:
+                    break
+            first = False
+            if not b.bank_channels():
                 break
             keys = [f"ch{c['bank_slot']}.pan" for c in b.bank_channels() if b.has(f"ch{c['bank_slot']}.pan")]
             try:
@@ -1417,6 +1430,9 @@ def pan_overview(group: Optional[str] = None, names: Optional[List[str]] = None,
             except CubaseError:
                 pass
             for c in b.bank_channels():
+                if c["index"] in done_idx:
+                    continue
+                done_idx.add(c["index"])
                 n = _norm_name(c["name"])
                 if members is not None and n not in members:
                     continue
