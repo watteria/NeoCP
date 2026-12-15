@@ -268,42 +268,69 @@ def _track_count_hint(b: CubaseBridge) -> int:
     return len(b.bank_channels())
 
 
+def _norm_name(text: Any) -> str:
+    """Name as compared when looking a track up: no edge/double spaces, no case ('AGOGO ' == 'agogo')."""
+    return re.sub(r"\s+", " ", str(text or "")).strip().casefold()
+
+
 def _resolve_track(b: CubaseBridge, track: Any) -> int:
-    """Accept an index or a (case-insensitive) track name."""
+    """Accept an index or a track name. A name is looked up in the WHOLE project: an exact match (ignoring case
+    and stray spaces) beats any partial one, wherever it is; a partial match is accepted only when it is the only
+    one, otherwise it raises listing the candidates (it used to take the first partial hit of the current page,
+    which put an EQ on the wrong track)."""
     if isinstance(track, int) or (isinstance(track, str) and track.strip().lstrip("-").isdigit()):
         return int(track)
-    name = str(track).strip().lower()
-    for ch in b.bank_channels():
-        if ch["name"].lower() == name:
-            return ch["index"]
-    for ch in b.bank_channels():
-        if name in ch["name"].lower():
-            return ch["index"]
-    # not in the mirrored bank page: look through the other pages (projects with more than bank_size tracks)
+    name = _norm_name(track)
+    partial: List[Tuple[int, str]] = []
+
+    def scan() -> Optional[int]:
+        for ch in b.bank_channels():
+            n = _norm_name(ch["name"])
+            if n == name:
+                return ch["index"]
+            if name and name in n and all(ch["index"] != i for i, _ in partial):
+                partial.append((ch["index"], ch["name"].strip()))
+        return None
+
+    hit = scan()
+    if hit is not None:
+        return hit
     start_page = b.bank_offset // b.bank_size
     page = 0
-    while True:
+    while True:  # the other pages of a project with more tracks than the bank size
+        if page == start_page:
+            page += 1
+            continue
         moved = b.move_bank(page)
-        if moved < page:
+        if moved < page or not b.bank_channels():
             break  # past the last page
-        chans = b.bank_channels()
-        for ch in chans:
-            if ch["name"].lower() == name:
-                return ch["index"]
-        for ch in chans:
-            if name in ch["name"].lower():
-                return ch["index"]
-        if not chans:
-            break
+        hit = scan()
+        if hit is not None:
+            return hit  # the bank stays on that page: the caller needs it there
         page += 1
-    b.move_bank(start_page)
-    raise CubaseError(f"no track named '{track}'")
+    if b.bank_offset // b.bank_size != start_page:
+        b.move_bank(start_page)
+    if len(partial) == 1:
+        return partial[0][0]
+    if partial:
+        raise CubaseError(f"'{str(track).strip()}' matches {len(partial)} tracks, use the exact name or the index: "
+                          + ", ".join(f"{n} (#{i})" for i, n in partial[:8]))
+    raise CubaseError(f"no track named '{str(track).strip()}'")
 
 
 def _select(b: CubaseBridge, track: Any) -> Dict[str, Any]:
+    """Select a track and CHECK that Cubase's selected channel is really that one (it is the target of the
+    plug-in tools): an unconfirmed selection raises instead of letting the next tool act on another track."""
     idx = _resolve_track(b, track)
     name = b.select_track(idx)
-    return {"index": idx, "name": name}
+    for attempt in range(2):
+        now = b.channel_title("sel")
+        if now is not None and _norm_name(now) == _norm_name(name):
+            return {"index": idx, "name": name, "selected": now}
+        if attempt == 0:
+            b.select_track(idx, wait=2.0)
+    raise CubaseError(f"Cubase did not select '{str(name).strip()}' (the selected channel is "
+                      f"'{str(b.channel_title('sel') or '').strip()}'): nothing was changed")
 
 
 # ============================================================ connection / session
@@ -1279,13 +1306,145 @@ def set_track_volume(track: TrackRef, db: Optional[float] = None, normalized: Op
     return _set_level(b, f"{pre}.volume", db, normalized)
 
 
+def _pan_label(value: Optional[float]) -> Optional[str]:
+    """'C', 'L45' or 'R58' from the normalized pan value (0 = hard left, 0.5 = centre, 1 = hard right)."""
+    if value is None:
+        return None
+    p = float(value) * 2.0 - 1.0
+    pct = int(round(abs(p) * 100))
+    return "C" if pct == 0 else (f"L{pct}" if p < 0 else f"R{pct}")
+
+
 @tool
 def set_track_pan(track: TrackRef, pan: float) -> Dict[str, Any]:
-    """Set pan: -1.0 = hard left, 0 = center, 1.0 = hard right."""
+    """Set pan: -1.0 = hard left, 0 = center, 1.0 = hard right. The answer is a fresh READ of Cubase after the
+    write: value (normalized), `label` (C / L45 / R58 computed from that value), `display` (Cubase's own text) and
+    a warning when the two disagree or the value is not what was asked."""
     b = bridge()
     pre = b.track_prefix(_resolve_track(b, track))
-    st = b.set_and_wait(f"{pre}.pan", (max(-1.0, min(1.0, pan)) + 1.0) / 2.0)
-    return {"pan": pan, "display": b.display(f"{pre}.pan"), "value": st["value"]}
+    key = f"{pre}.pan"
+    want = (max(-1.0, min(1.0, pan)) + 1.0) / 2.0
+    b.set_and_wait(key, want)
+    time.sleep(0.12)
+    try:
+        b.fresh([key])  # read it back from the script, not the echo of what was just written
+    except CubaseError:
+        pass
+    st = b.get(key)
+    shown = b.display(key)
+    label = _pan_label(st["value"])
+    out: Dict[str, Any] = {"track": b.channel_title(pre), "pan": pan, "value": st["value"], "label": label,
+                           "display": shown, "value_source": "re-read after the write"}
+    warns: List[str] = []
+    if st["value"] is not None and abs(st["value"] - want) > 0.01:
+        warns.append(f"asked for {_pan_label(want)}, Cubase now holds {label} (the channel may be in automation "
+                     "Read mode, which ignores manual writes)")
+    disp = re.sub(r"\s+", "", str(shown or "")).upper()
+    if disp and label and disp[:1] in "LRC" and disp != label.upper() and disp not in {"CENTER", "CENTRO"}:
+        warns.append(f"Cubase's text ({shown}) and the value ({label}) disagree: it may not have refreshed its "
+                     "display yet; read it again with pan_overview")
+    if warns:
+        out["warnings"] = warns
+    return out
+
+
+def _group_members(b: CubaseBridge, group: str) -> Tuple[Optional[str], set]:
+    """(canonical group name, normalized names of every channel that ends up in that group): the channels routed
+    to it and, recursively, those routed to the groups inside it. Read from each channel's output (tag 4102)."""
+    chans: List[Tuple[str, str, str]] = []  # (name, type, output display)
+    off = 0
+    while True:
+        r = b.request("da_channels", root="mixconsole", offset=off, limit=60, tags=[4102], timeout=20)
+        for c in r.get("channels", []):
+            outp = next((str(p_.get("display") or "") for p_ in c.get("params", []) if p_.get("tag") == 4102), "")
+            chans.append((str(c.get("title") or ""), str(c.get("type") or ""), outp))
+        if not r.get("more") or not r.get("channels"):
+            break
+        off = r["next_offset"]
+    want = _norm_name(group)
+    groups = [n for n, t, _ in chans if "group" in t.lower() or "fx" in t.lower() or "output" in t.lower()]
+    exact = [n for n in groups if _norm_name(n) == want]
+    cand = exact or [n for n in groups if want in _norm_name(n)]
+    if len(cand) != 1:
+        if not cand:
+            raise ValueError(f"no group named '{group}'")
+        raise ValueError(f"'{group}' matches several groups, use the exact name: " + ", ".join(c.strip() for c in cand[:8]))
+    canon = cand[0]
+    members: set = set()
+    todo = [_norm_name(canon)]
+    seen = set(todo)
+    while todo:
+        g = todo.pop()
+        for n, t, outp in chans:
+            if _norm_name(outp) == g and _norm_name(n) not in members:
+                members.add(_norm_name(n))
+                if "group" in t.lower() and _norm_name(n) not in seen:
+                    seen.add(_norm_name(n))
+                    todo.append(_norm_name(n))
+    return canon.strip(), members
+
+
+@tool
+def pan_overview(group: Optional[str] = None, names: Optional[List[str]] = None, start_page: int = 0,
+                 max_seconds: float = 100.0) -> Dict[str, Any]:
+    """Pan of MANY tracks at once: one row per track with name, normalized value, label (C / L45 / R58) and
+    Cubase's own text. Cubase only exposes the pan through its 32-track mirror, so this walks the pages of the
+    mirror (the bank is put back where it was). group = only the channels routed to that group (recursively,
+    e.g. 'G - BONGOS'); names = name substrings. For a long project it works within `max_seconds` and says
+    `complete: false` with `next_page`: call again with start_page=next_page and the same filters; rows are not
+    repeated. Reading only."""
+    b = bridge()
+    size = b.bank_size
+    max_seconds = max(10.0, min(float(max_seconds), 110.0))
+    canon, members = (None, None)
+    if group:
+        canon, members = _group_members(b, group)
+    want = [_norm_name(n) for n in (names or [])]
+    view_page = b.bank_offset // size
+    rows: List[Dict[str, Any]] = []
+    t0 = time.time()
+    pg = max(0, int(start_page))
+    per_page = 0.0
+    complete = True
+    try:
+        while True:
+            t_page = time.time()
+            if b.move_bank(pg) < pg or not b.bank_channels():
+                break
+            keys = [f"ch{c['bank_slot']}.pan" for c in b.bank_channels() if b.has(f"ch{c['bank_slot']}.pan")]
+            try:
+                b.fresh(keys)  # re-read straight from the script: the pushed state can lag after a page change
+            except CubaseError:
+                pass
+            for c in b.bank_channels():
+                n = _norm_name(c["name"])
+                if members is not None and n not in members:
+                    continue
+                if want and not any(w in n for w in want):
+                    continue
+                key = f"ch{c['bank_slot']}.pan"
+                if not b.has(key):
+                    continue
+                st = b.get(key)
+                rows.append({"index": c["index"], "name": c["name"].strip(), "value": None if st["value"] is None else round(st["value"], 4),
+                             "label": _pan_label(st["value"]), "display": b.display(key)})
+            per_page = max(per_page, time.time() - t_page)
+            pg += 1
+            if time.time() - t0 + per_page * 1.2 > max_seconds:
+                complete = False
+                break
+    finally:
+        if b.bank_offset // size != view_page:
+            b.move_bank(view_page)
+    out: Dict[str, Any] = {"count": len(rows), "complete": complete, "rows": rows}
+    if canon:
+        out["group"] = canon
+        out["group_members"] = len(members or ())
+    if not complete:
+        # the next page only if there is one: moving there below the limit proves it exists
+        out["next_page"] = pg
+        out["note"] = "PARTIAL: call pan_overview again with start_page=next_page and the same filters; rows are not repeated."
+    return out
 
 
 @tool
@@ -4258,7 +4417,8 @@ def activity_map(tracks: Optional[List[str]] = None, start_bar: float = 1.0, end
     substrings to limit it (indexes only work for the mirrored page). dry_run=True only ESTIMATES (no playback, no
     cursor move, no tempo-map scan). Long songs are done in chunks of `chunk_s` seconds of playback so a call never
     runs past the client's time limit: when `complete` is false, call again with resume=True (same arguments) and
-    it continues where it stopped, merging the results. threshold = meter level (0..1) above which a bar counts as
+    it continues where it stopped, merging the results; resume ignores the other arguments and the cursor (it
+    always continues the stored run from the next bar, so moving the cursor in between does not matter). threshold = meter level (0..1) above which a bar counts as
     active. max_passes is kept for compatibility and ignored."""
     b = bridge()
     bpb = beats_per_bar
@@ -4275,6 +4435,11 @@ def activity_map(tracks: Optional[List[str]] = None, start_bar: float = 1.0, end
             else:
                 names.append(str(t))
     chunk_s = max(_ACTIVITY_MIN_CHUNK, min(float(chunk_s), 110.0))
+    if resume and not dry_run and _activity_partial.get("args"):
+        # continue the stored run exactly as it was started; the cursor and the other arguments do not matter
+        a0 = _activity_partial["args"]
+        start_bar, end_bar, res_bars = a0["start_bar"], a0["end_bar"], a0["res_bars"]
+        names, bpb, threshold = a0["names"], a0["bpb"], a0["threshold"]
     if dry_run:
         end, secs, how = _activity_estimate(b, start_bar, end_bar, bpb)
         return {"dry_run": True, "bars": [start_bar, end], "song_seconds": round(secs, 1), "passes": 1,
@@ -4284,12 +4449,13 @@ def activity_map(tracks: Optional[List[str]] = None, start_bar: float = 1.0, end
     end = _song_end_bar(b, end_bar, bpb)
     if end <= start_bar:
         raise ValueError(f"end_bar ({end}) must be after start_bar ({start_bar})")
-    key = json.dumps([start_bar, end, res_bars, names, bpb])
     nbins = max(1, int(math.ceil((end - start_bar) / res_bars - 1e-9)))
-    st = _activity_partial if (resume and _activity_partial.get("key") == key) else None
+    st = _activity_partial if (resume and _activity_partial.get("args")) else None
     if st is None:
         _activity_partial.clear()
-        _activity_partial.update({"key": key, "next_bar": start_bar, "series": {4009: {}, 4012: {}}, "meta": {},
+        _activity_partial.update({"args": {"start_bar": start_bar, "end_bar": end, "res_bars": res_bars, "names": names,
+                                           "bpb": bpb, "threshold": threshold},
+                                  "next_bar": start_bar, "series": {4009: {}, 4012: {}}, "meta": {},
                                   "seconds_played": 0.0})
         st = _activity_partial
     cur = float(st["next_bar"])
@@ -4840,9 +5006,12 @@ def load_instrument(name: str, track: Optional[TrackRef] = None) -> Dict[str, An
     slots = [s for s in _plugin_slots(b, track) if s["kind"] == "instrument"]
     if not slots:
         raise CubaseError("this track has no instrument slot: use an instrument track (create_instrument_track)")
+    dest = b.channel_title("sel")
     r = _load_into(b, slots[0], name, "instrument")
     b.wait_for(lambda: ((b.objects.get("sel.inst") or {}).get("plugin") or {}).get("name") == r["loaded"], 3.0)
     r["track"] = b.channel_title("sel")
+    r["target_channel"] = (dest or "").strip() or None
+    r["selected_via"] = "given track (verified)" if track is not None else "the track already selected in Cubase"
     r["instrument_now"] = ((b.objects.get("sel.inst") or {}).get("plugin") or {}).get("name")
     return r
 
@@ -4850,11 +5019,15 @@ def load_instrument(name: str, track: Optional[TrackRef] = None) -> Dict[str, An
 @tool
 def load_effect(name: str, track: Optional[TrackRef] = None, slot: Optional[int] = None) -> Dict[str, Any]:
     """Insert an effect by name (Cubase 15+), e.g. 'Compressor', 'REVerence', 'FabFilter Pro-Q', 'delay'.
-    slot = insert position (0-based); default = first empty insert slot."""
+    slot = insert position (0-based); default = first empty insert slot. Without `track` it loads on the track
+    that is SELECTED in Cubase (the safest way: select it by hand). With `track` it selects that track first and
+    refuses to load if Cubase did not confirm the selection. The answer always says where it loaded:
+    `target_channel` (read from Cubase before AND after loading) and `selected_via`."""
     b = bridge()
     fx = [s for s in _plugin_slots(b, track) if s["kind"] == "effect"]
     if not fx:
         raise CubaseError("no insert slots found on this track")
+    dest = b.channel_title("sel")
     if slot is not None:
         if not 0 <= slot < len(fx):
             raise ValueError(f"slot must be 0..{len(fx) - 1}")
@@ -4863,7 +5036,13 @@ def load_effect(name: str, track: Optional[TrackRef] = None, slot: Optional[int]
         empty = [s for s in fx if not s.get("title") or str(s.get("title")).lower() in ("no effect", "empty", "none")]
         target = (empty or fx)[0]
     r = _load_into(b, target, name, "fx")
-    r["track"] = b.channel_title("sel")
+    after = b.channel_title("sel")
+    r["track"] = after
+    r["target_channel"] = (dest or "").strip() or None
+    r["selected_via"] = "given track (verified)" if track is not None else "the track already selected in Cubase"
+    if dest is not None and after is not None and _norm_name(dest) != _norm_name(after):
+        r["warnings"] = [f"the selected channel changed from '{dest.strip()}' to '{after.strip()}' while loading: "
+                         "check where the plug-in ended up (get_chain)"]
     r["slot"] = fx.index(target)
     return r
 
@@ -4999,7 +5178,9 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: Optiona
       swell (per rate_beats), steps (trance gate: steps=[...] per rate_beats), hold.
     curve: linear | exp | log | s. Omit it for the natural default of the shape; an explicit "linear" is a
     straight line in the unit of the target (dB for volume).
-    dry_run=True only returns a preview. The track is left in Read mode so you hear the result."""
+    dry_run=True only returns a preview, plus the channel it WOULD write on (`channel`, `channel_index`) and the
+    exact control (`writes_to`): check them before running it for real. The track is left in Read mode so you
+    hear the result."""
     from . import automation as AU
     warnings: List[str] = []
     if points:
@@ -5017,8 +5198,24 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: Optiona
     length = bars * beats_per_bar
     preview = AU.sample(crv, length, max(0.25, length / 32))
     if dry_run:
-        return {"target": target, "start_bar": start_bar, "bars": bars, "preview": preview,
-                **({"warnings": warnings} if warnings else {})}
+        out: Dict[str, Any] = {"target": target, "start_bar": start_bar, "bars": bars, "preview": preview}
+        try:  # say WHERE it would write, without writing: resolve the track (and a plug-in target) for real
+            bb = bridge()
+            didx = _resolve_track(bb, track)
+            dpre = bb.track_prefix(didx)
+            out["channel"] = (bb.channel_title(dpre) or "").strip()
+            out["channel_index"] = didx
+            dt = _automation_target(bb, didx, target)
+            out["writes_to"] = dt.get("label") or dt.get("key") or target
+            out["target_unit"] = dt.get("unit")
+            sel = bb.channel_title("sel")
+            if dt.get("kind") == "da" and sel and _norm_name(sel) != _norm_name(out["channel"]):
+                warnings.append(f"to resolve the plug-in target NeoCP selected '{out['channel']}' (it was '{sel.strip()}')")
+        except (CubaseError, ValueError) as e:
+            warnings.append(f"cannot resolve where it would write: {e}")
+        if warnings:
+            out["warnings"] = warnings
+        return out
     b = bridge()
     idx = _resolve_track(b, track)
     tgt = _automation_target(b, idx, target)

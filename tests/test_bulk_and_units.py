@@ -293,7 +293,7 @@ def test_activity_map_works_in_chunks_and_resumes(mock_bridge, monkeypatch):
     for _ in range(10):
         if done["complete"]:
             break
-        done = call(S.activity_map, end_bar=3, chunk_s=1.0, resolution_bars=0.5, resume=True)
+        done = call(S.activity_map, resume=True, chunk_s=1.0)  # no other arguments: the stored run is continued
     assert done["complete"] is True and done["done_until_bar"] == 3 and not S._activity_partial
 
 

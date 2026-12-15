@@ -11,7 +11,7 @@ The installer needs no admin rights and no pre-installed Python. Full guide (Spa
 
 ## New in 1.5.0 (probado en un Cubase 16 real con un proyecto de 251 canales)
 
-Resumen: NeoCP ahora **se diagnostica solo** (`neocp doctor`), **sabe qué pistas están congeladas** y las descongela, **busca por qué va a tirones** la reproducción, **declara qué hace cada herramienta** para pedir menos permisos, **deshace** lo que escribe, compara A/B a ciegas, mide la consistencia de la voz, amplía sus unidades reales con perfiles propios y **ya no salta marcadores**. También **restaura una foto de la mezcla** (`restore_snapshot`, primero enseña qué cambiaría), **resume la sesión** (`session_summary`) y **aprende las unidades reales de un plugin nuevo** (`learn_parameter_scale`). 118 herramientas.
+Resumen: NeoCP ahora **se diagnostica solo** (`neocp doctor`), **sabe qué pistas están congeladas** y las descongela, **busca por qué va a tirones** la reproducción, **declara qué hace cada herramienta** para pedir menos permisos, **deshace** lo que escribe, compara A/B a ciegas, mide la consistencia de la voz, amplía sus unidades reales con perfiles propios y **ya no salta marcadores**. También **restaura una foto de la mezcla** (`restore_snapshot`, primero enseña qué cambiaría), **resume la sesión** (`session_summary`) y **aprende las unidades reales de un plugin nuevo** (`learn_parameter_scale`). 119 herramientas.
 
 **Al actualizar:** el script de Cubase cambia de versión (1.5.0). Ejecuta `neocp-install`, pulsa **Reload Scripts** en el MIDI Remote Manager de Cubase y reinicia Claude Desktop; `neocp doctor` te dirá si el script cargado no coincide.
 
@@ -23,6 +23,14 @@ Resumen: NeoCP ahora **se diagnostica solo** (`neocp doctor`), **sabe qué pista
 * **`activity_map`** ya no recorre bancos de 32 pistas: lee los medidores de todos los canales en **una sola** reproducción. `dry_run` solo estima (no mueve cursor, banco ni transporte) y las canciones largas se hacen por trozos de ≤ 90 s con `resume=True`.
 * **`get_chain`** da `active` por plugin (apagado con su botón ≠ bypass) y **`project_state_check`** avisa de plugins apagados en los buses master.
 * **`bridge_health`**: `connected=false` justo tras arrancar el servidor significa «sin handshake todavía», no «Cubase caído»; ahora lo explica (`handshake_done`, `state`).
+
+### Paneo, nombres de pista y cargas en la pista correcta (solo servidor)
+* **`pan_overview`** (nueva, solo lectura): el paneo de **todas** las pistas de golpe (nombre, valor, `C` / `L45` / `R58` y el texto de Cubase), con `group='G - BONGOS'` (recursivo) o `names=[...]`. El paneo solo existe en el espejo de 32 pistas, así que recorre los bancos con límite de tiempo (`complete`, `next_page`).
+* **`set_track_pan`** relee Cubase tras escribir y devuelve `label` calculado del valor; avisa si el texto de Cubase y el valor no coinciden (antes podía dar valor 0,5 y «R58» cuando lo real era L45).
+* **Nombres de pista:** un nombre exacto (sin mayúsculas ni espacios sobrantes: `'AGOGO '`) gana a cualquier coincidencia parcial, esté en la página que esté; una coincidencia parcial solo vale si es única, y si hay varias da error con la lista de candidatos (antes cogía la primera parcial de la página actual: así acabó un EQ en otra pista). `select_track` **comprueba** que Cubase seleccionó esa pista y, si no, falla sin tocar nada.
+* **`load_effect` / `load_instrument`** devuelven `target_channel` (leído de Cubase antes y después) y `selected_via`; sin `track` cargan en la pista seleccionada.
+* **`write_automation` con `dry_run`** dice en qué canal escribiría (`channel`, `channel_index`) y el control exacto (`writes_to`).
+* **`activity_map` con `resume=True`** continúa la pasada guardada sin importar el cursor ni el resto de argumentos.
 
 ### Panel A/B: descarga robusta de los clips
 * El servidor sirvió bien los clips en todas las pruebas sin navegador (100 descargas seguidas y 100 en paralelo, con sondeo en paralelo, 0 errores); el fallo que se vio en el navegador (≈19 s y corte) apunta a algo entre el navegador y el servidor (por ejemplo un antivirus con escudo web). Por eso el panel **ya no depende de una descarga grande**: baja cada clip en **trozos de 96 KB**, con **tiempo límite de 5 s por intento**, **hasta 5 intentos**, comprobación del tamaño recibido y texto «Cargando audio… (intento 2/5)» en el botón. Los clips se precargan al abrir el panel.
@@ -154,7 +162,7 @@ Resumen: NeoCP ahora **se diagnostica solo** (`neocp doctor`), **sabe qué pista
 * **Automation writing** (`write_automation`): ramps, fades, LFO, sidechain-style ducking, swells, trance gates and breakpoints on volume, pan, mute, sends, quick controls, instrument parameters or any plug-in parameter. It is performed in real time with Auto-Latch and the track is left in Read mode.
 * **Instruments and effects by name** (Cubase 15+): `load_instrument`, `load_effect`, `create_instrument_track`, `search_plugins`, `list_plugin_slots`.
 
-## What's inside (118 tools)
+## What's inside (119 tools)
 * Live, two-way control through a MIDI Remote script: transport, tempo, locators, a 32-channel mixer with real dB values, sends, EQ, pre-filter, strip modules, inserts, instrument, quick controls and Control Room.
 * All 1454 Cubase key commands, with search.
 * DirectAccess (Cubase 13.0.50+): read and set any plug-in parameter by name. Load plug-ins on Cubase 15+.

@@ -36,7 +36,7 @@ Este proyecto parte del análisis de los servidores existentes: [hedidjs/cubase-
 | Mezcla en bucle cerrado | ✗ | ✗ | **✓ escucha → ajusta faders/EQ → vuelve a escuchar** |
 | Automatización (curvas, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volumen, pan, envíos, quick controls, cualquier parámetro de plug-in** |
 | Cargar instrumento o efecto por nombre | ✗ | ✓ | **✓ "pon un Retrologue", "añade una reverb" (Cubase 15)** |
-| Herramientas MCP | 13 | ~20 | **118, más recursos y prompts** |
+| Herramientas MCP | 13 | ~20 | **119, más recursos y prompts** |
 | Tests | ✗ | parciales | **Extremo a extremo: el script real corre en un simulador de Cubase** |
 
 ## Arquitectura
@@ -161,7 +161,7 @@ Después pregunta a Claude: *"¿qué hay en mi proyecto de Cubase?"*
 
 NeoCP no puede darse permisos a sí mismo (los guarda y aplica tu cliente, y los concedes tú), pero sí declara qué hace cada herramienta con las anotaciones estándar de MCP: **solo lectura**, **escritura** (se puede deshacer con `undo`) o **destructiva** (borra o sobrescribe: `undo`, `write_automation`, `clear_automation`, `remove_plugin`, `track_operation`, `execute_command`, `project_action`). En Claude Desktop, abre *Ajustes → Conectores → NeoCP* y deja el grupo de solo lectura en *Permitir siempre*; las de escritura y las destructivas pueden seguir pidiendo aprobación. La lista completa está en `neocp/permissions.py`.
 
-## Herramientas (118)
+## Herramientas (119)
 
 **Conexión y sesión**: `connection_status`, `reconnect`, `get_session_info`, `review_project` (revisión instantánea: solos olvidados, pistas armadas, faders altos o sin equilibrar, todo al centro, sin envíos…), `list_tracks`, `get_track_info`, `get_selected_track_info`, `doctor` (diagnóstico de la instalación), `diagnose_performance` (por qué va a tirones la reproducción), `plugin_profiles` (qué plugins sabe pasar a dB/Hz/ms), `frozen_tracks` (qué pistas están congeladas) y `unfreeze_track` (descongela una, con confirmación en Cubase)
 
