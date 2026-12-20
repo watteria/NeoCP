@@ -510,6 +510,7 @@ class CubaseBridge:
         if ent and not refresh and time.time() - ent[0] < 30:
             return ent[1]
         rows: List[str] = []
+        types: List[str] = []
         seen = set()
         off = 0
         try:
@@ -525,14 +526,23 @@ class CubaseBridge:
                     if "output" in str(c.get("type") or "").lower():
                         continue
                     rows.append(self._bank_key(c.get("title")))
+                    types.append(str(c.get("type") or ""))
                 if not r.get("more") or not chans:
                     break
                 off = r["next_offset"]
         except Exception:
-            rows = []
+            rows, types = [], []
+        self._order_types = types
         self._order_cache = (time.time(), rows)
         self._order_len = len(rows) or None
         return rows
+
+    def channel_type(self, index: int) -> Optional[str]:
+        """DirectAccess type of the mixer channel with absolute `index` (AudioChannel, MidiChannel, Synth,
+        GroupChannel, FxChannel...), or None when the channel list cannot be read."""
+        self._channel_order()
+        types = getattr(self, "_order_types", None) or []
+        return types[index] if 0 <= index < len(types) else None
 
     def locate_bank(self, expected: Optional[int] = None) -> Optional[int]:
         """Absolute index of the first mirrored slot, found by matching the mirrored titles against Cubase's own

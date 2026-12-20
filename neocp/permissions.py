@@ -42,6 +42,7 @@ READ_ONLY = frozenset({
     "analyze_audio_file", "compare_to_reference", "show_spectrogram", "list_genre_profiles",
     "music_theory", "generate_chord_progression", "generate_bassline", "generate_arpeggio", "generate_melody",
     "transform_notes", "generate_drum_pattern", "frozen_tracks", "pan_overview",
+    "read_midi_part", "analyze_midi_file", "midi_routing",
 })
 
 # Escriben (valores, selección, transporte, archivos) pero se pueden deshacer: destructiveHint=False.
@@ -53,7 +54,8 @@ WRITES = frozenset({
     "set_quick_control", "set_object_parameter", "set_plugin_parameter", "load_plugin",
     "set_object_parameter_units", "send_destination", "control_room", "set_control", "export_midi_file",
     "play_notes", "stop_notes", "record_notes_to_track", "create_song_sketch", "mix_snapshot", "restore_snapshot", "learn_parameter_scale", "ab_prepare",
-    "ab_switch", "ab_finish", "set_automation_mode", "produce_song", "unfreeze_track", "load_instrument", "load_effect", "create_instrument_track",
+    "ab_switch", "ab_finish", "request_midi_export", "copy_midi_routing", "humanize_midi_track", "edit_midi_notes",
+    "create_midi_track_from_notes", "set_automation_mode", "produce_song", "unfreeze_track", "load_instrument", "load_effect", "create_instrument_track",
     # escuchan con el proyecto sonando (solo, cursor, reproducir) o con varios modos
     "listen", "listen_to_cubase", "listen_to_channel", "listen_to_meters", "meter_window",
     "measure_song_loudness", "activity_map", "analyze_vocal_consistency", "check_mix_against_genre",

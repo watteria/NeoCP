@@ -77,6 +77,9 @@ def args_for(name, wav):
         "produce_song": {"genre": "house", "bars": 4, "tracks": {"drums": 0, "bass": 1, "chords": 2},
                          "parts": ["drums", "bass", "chords"], "create_tracks": False, "speed": 8.0,
                          "listen_after": False},
+        "request_midi_export": None, "read_midi_part": None, "analyze_midi_file": None, "midi_routing": None,
+        "copy_midi_routing": None, "humanize_midi_track": None, "edit_midi_notes": None,
+        "create_midi_track_from_notes": None,  # need a .mid / Cubase dialogs: covered in test_midi_edit.py
         "bind_new_command": None,  # writes to the user's home; covered in test_e2e with a temp dir
         "run_selftest": {}, "review_project": {}, "reconnect": {},
         "get_param_all_channels": {"parameter": "thresh"}, "get_chain": {"channel": 1},
