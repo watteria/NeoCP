@@ -42,7 +42,7 @@ READ_ONLY = frozenset({
     "analyze_audio_file", "compare_to_reference", "show_spectrogram", "list_genre_profiles",
     "music_theory", "generate_chord_progression", "generate_bassline", "generate_arpeggio", "generate_melody",
     "transform_notes", "generate_drum_pattern", "frozen_tracks", "pan_overview",
-    "read_midi_part", "analyze_midi_file", "midi_routing",
+    "read_midi_part", "analyze_midi_file", "audit_midi_file", "midi_routing",
 })
 
 # Escriben (valores, selección, transporte, archivos) pero se pueden deshacer: destructiveHint=False.

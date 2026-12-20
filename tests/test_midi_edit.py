@@ -218,3 +218,34 @@ def test_undo_explains_imported_tracks():
     with pytest.raises(CubaseError) as ex:
         S._restore_write(b, {"kind": "midi_import", "key": {}, "before": {"value": 0}})
     assert "Edit > Undo" in str(ex.value)
+
+
+def test_audit_recommends_by_name_and_feel(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path))
+    pytest.importorskip("mido")
+    rnd = random.Random(2)
+    human = _rhodes()
+    human["name"] = "RHODES"
+    for n in human["notes"]:  # tocado a mano: velocity variada, fuera de rejilla, duraciones distintas
+        n["velocity"] = rnd.randint(40, 110)
+        n["start_tick"] += rnd.randint(-25, 25) + 31
+        n["duration_ticks"] = rnd.randint(100, 800)
+    robot = _sax()
+    robot["name"] = "SAXO TENOR SECCIO"
+    drums = _rhodes()
+    drums["name"] = "G - PAILAS"
+    ME.write_smf(str(tmp_path / "midi" / "a.mid"), [human, robot, drums], PPQ, [(0, 100.0)], [(0, 4, 4)])
+    r = json.loads(S.audit_midi_file())
+    by = {t["track"]: t for t in r["tracks"]}
+    assert by["RHODES"]["family"] == "keys" and by["RHODES"]["recommendation"] == "leave"
+    assert by["SAXO TENOR SECCIO"]["family"] == "sax" and by["SAXO TENOR SECCIO"]["recommendation"] in ("humanize", "partial")
+    assert "style='sax'" in by["SAXO TENOR SECCIO"]["suggested_call"]
+    assert by["G - PAILAS"]["recommendation"] == "leave" and by["G - PAILAS"]["family"] == "drums"
+    assert r["summary"]["leave"] == 2
+    assert r["tracks"][0]["track"] == "SAXO TENOR SECCIO"  # lo que merece la pena, primero
+
+
+def test_identify_family():
+    f = ME.identify_family
+    assert [f(x) for x in ("rodes", "CUERNO FRANCES", "baix", "veu 2", "VIBRAPHONE", "zzz")] == \
+        ["keys", "brass", "bass", "voice", "mallets", "unknown"]

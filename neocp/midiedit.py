@@ -448,7 +448,7 @@ def humanize_track(track: Dict[str, Any], tm: TimeMap, style: str, intensity: fl
     rng = random.Random(seed)
     s = tm.ppq / 480.0  # los valores en ticks están pensados a 480 PPQ
     ppq = tm.ppq
-    orig = [dict(n) for n in track["notes"]]
+    orig = [dict(n, _id=i) for i, n in enumerate(track["notes"])]
     notes = [dict(n) for n in orig]
     ccs = [dict(c) for c in track["controllers"]]
     report: Dict[str, Any] = {"style": key, "intensity": k, "seed": seed, "input_notes": len(orig)}
@@ -524,7 +524,13 @@ def humanize_track(track: Dict[str, Any], tm: TimeMap, style: str, intensity: fl
     have = {c["cc"] for c in ccs}
     added = {"cc64": 0, "cc11": 0, "cc1": 0}
     if key == "keys":
-        if not (keep_existing_cc and 64 in have):
+        med_len = sorted(max(n["duration_ticks"] for n in g) for g in groups)[len(groups) // 2]
+        if keep_existing_cc and 64 in have:
+            pass
+        elif med_len < ppq * 0.75:
+            report["pedal"] = ("skipped: the part is staccato / comping (median chord length "
+                               f"{med_len / ppq:.2f} beats); a sustain pedal would blur it")
+        else:
             pedal = _pedal(notes, groups, tm, k, rng, channel)
             new_cc += pedal
             added["cc64"] = len(pedal)
@@ -538,15 +544,19 @@ def humanize_track(track: Dict[str, Any], tm: TimeMap, style: str, intensity: fl
             new_cc += c1
             added["cc1"] = len(c1)
     out = sanitize({**track, "notes": notes, "controllers": ccs + new_cc}, tm)
-    # informe
-    pairs = list(zip(sorted(orig, key=lambda n: (n["start_tick"], n["pitch"])), sorted(out["notes"], key=lambda n: (n["start_tick"], n["pitch"]))))
-    if len(out["notes"]) == len(orig):
+    # informe: cada nota se empareja por identidad (no por orden, que cambia al mover las notas)
+    by_id = {n["_id"]: n for n in out["notes"] if "_id" in n}
+    pairs = [(a, by_id[a["_id"]]) for a in orig if a["_id"] in by_id]
+    if pairs:
         shifts = [abs(b["start_tick"] - a["start_tick"]) for a, b in pairs]
         vd = [b["velocity"] - a["velocity"] for a, b in pairs]
         report["mean_timing_shift_ticks"] = round(sum(shifts) / len(shifts), 2)
         report["max_timing_shift_ticks"] = max(shifts)
         report["mean_velocity_change"] = round(sum(vd) / len(vd), 2)
+        report["mean_abs_velocity_change"] = round(sum(abs(x) for x in vd) / len(vd), 2)
         report["velocity_change_range"] = [min(vd), max(vd)]
+    for n in out["notes"]:
+        n.pop("_id", None)
     report["output_notes"] = len(out["notes"])
     report["controller_events_added"] = added
     report["phrases"] = len(phrases)
@@ -762,3 +772,136 @@ def _interp(points: Sequence[Tuple[float, float]], x: float) -> float:
         if x <= x1:
             return y0 + (y1 - y0) * ((x - x0) / (x1 - x0) if x1 != x0 else 0.0)
     return points[-1][1]
+
+
+# ---------------------------------------------------------------------------------------------- auditoría
+
+# familia de instrumento por palabras del nombre de la pista (español, catalán, inglés); gana la primera que coincide
+FAMILIES: List[Tuple[str, Tuple[str, ...]]] = [
+    ("drums", ("bateria", "batería", "drum", "bombo", "kick", "snare", "caja", "tom", "hat", "hihat", "oh", "pailas",
+               "platillo", "cymbal", "crash", "ride")),
+    ("percussion", ("conga", "bongo", "surdo", "agogo", "shaker", "cajon", "cajón", "perc", "palmas", "campana", "bell",
+                    "timbal", "pandero", "tambor", "claves", "guiro", "güiro", "flexatone", "cabasa", "maraca", "triangle")),
+    ("sax", ("sax", "saxo", "saxofon", "saxofón")),
+    ("brass", ("trompeta", "trumpet", "trombon", "trombón", "trombone", "cuerno", "corno", "horn", "fliscorno", "brass",
+               "metal", "tuba", "trompes", "trompetes", "valves")),
+    ("woodwind", ("flauta", "flute", "clarinet", "clarinete", "oboe", "fagot", "bassoon", "piccolo", "fusta", "vent")),
+    ("strings", ("violin", "violín", "viola", "cello", "chelo", "contrabaj", "string", "cuerda", "corda", "orquesta",
+                 "orquestra")),
+    ("bass", ("bajo", "baix", "bass")),
+    ("guitar", ("guitarra", "guitar", "charango", "ukulele", "banjo", "mandolin")),
+    ("keys", ("rhodes", "rodes", "wurli", "piano", "teclas", "teclat", "tecla", "keys", "clavinet", "clavi", "organ",
+              "órgano", "organo", "farfisa", "epiano", "e-piano", "harpsichord", "clavecin")),
+    ("mallets", ("vibra", "marimba", "xilofon", "xilófono", "glock", "celesta", "arpa", "harp")),
+    ("voice", ("veu", "voz", "vocal", "voice", "choir", "coro", "cor ", "lead vox", "backing")),
+    ("synth", ("synth", "pad", "arp", "lead", "pluck", "sint")),
+]
+# estilo de humanize_track que encaja con cada familia (None = todavía no hay)
+STYLE_FOR_FAMILY = {"keys": "rhodes", "brass": "brass", "sax": "sax", "woodwind": "sax"}
+
+
+def identify_family(name: str) -> str:
+    low = " " + " ".join(str(name or "").casefold().replace("-", " ").replace("_", " ").split()) + " "
+    words = set(low.split())
+    for fam, keys in FAMILIES:
+        for k in keys:
+            k = k.strip()
+            if len(k) <= 3:  # palabras cortas solo si son una palabra entera (evita 'oh' en 'pohe')
+                if k in words:
+                    return fam
+            elif k in low:
+                return fam
+    return "unknown"
+
+
+def audit_track(track: Dict[str, Any], tm: TimeMap, min_notes: int = 8) -> Dict[str, Any]:
+    """¿Merece la pena humanizar esta pista? Mide cuánto de mecánica es y recomienda: humanize | partial | leave | skip."""
+    ppq = tm.ppq
+    name = track["name"]
+    fam = identify_family(name)
+    notes = track["notes"]
+    out: Dict[str, Any] = {"track": name, "track_number_in_file": track["index"], "channels": track["channels"],
+                           "family": fam, "notes": len(notes)}
+    style = STYLE_FOR_FAMILY.get(fam)
+    out["style_available"] = style
+    if len(notes) < min_notes:
+        out.update({"recommendation": "skip", "reasons": [f"only {len(notes)} notes: nothing to judge"]})
+        return out
+    if fam in ("drums", "percussion"):
+        out.update({"recommendation": "leave", "reasons": ["drums and percussion are not humanized by NeoCP (no style "
+                                                           "for them); their feel comes from the groove, not from velocity/CC"]})
+        return out
+    vels = [n["velocity"] for n in notes]
+    mean_v = sum(vels) / len(vels)
+    sd_v = math.sqrt(sum((v - mean_v) ** 2 for v in vels) / len(vels))
+    top_share = max(vels.count(v) for v in set(vels)) / len(vels)
+    tol = max(1, ppq // 60)  # ~8 ticks a 480 PPQ
+    grid = ppq // 4
+    devs = [abs(n["start_tick"] - int(round(n["start_tick"] / grid)) * grid) for n in notes]
+    on_grid = sum(1 for d in devs if d <= tol) / len(notes)
+    durs = [n["duration_ticks"] for n in notes]
+    mean_d = sum(durs) / len(durs)
+    cv_d = math.sqrt(sum((d - mean_d) ** 2 for d in durs) / len(durs)) / mean_d if mean_d else 0.0
+    ccs = {c["cc"] for c in track["controllers"]}
+    metrics = {"velocity_stdev": round(sd_v, 1), "distinct_velocities": len(set(vels)),
+               "most_common_velocity_share_pct": round(100 * top_share, 1), "on_grid_pct": round(100 * on_grid, 1),
+               "duration_variation": round(cv_d, 2), "median_note_beats": round(sorted(durs)[len(durs) // 2] / ppq, 2),
+               "cc_used": sorted(ccs)}
+    out["metrics"] = metrics
+    reasons: List[str] = []
+    vel_m = 1.0 if (sd_v < 4 or top_share > 0.6) else 0.6 if sd_v < 8 else 0.25 if sd_v < 12 else 0.0
+    tim_m = 1.0 if on_grid > 0.9 else 0.6 if on_grid > 0.6 else 0.3 if on_grid > 0.3 else 0.0
+    dur_m = 1.0 if cv_d < 0.05 else 0.4 if cv_d < 0.15 else 0.0
+    parts = [(vel_m, 0.4), (tim_m, 0.3), (dur_m, 0.1)]
+    if fam in ("brass", "sax", "woodwind", "strings", "voice"):
+        expr_m = 1.0 if not (ccs & {11, 1}) else 0.0
+        parts.append((expr_m, 0.2))
+        if expr_m:
+            reasons.append("no CC11 (expression) or CC1 (modulation): sustained wind/string parts sound flat without them")
+    elif fam == "keys":
+        sustained = metrics["median_note_beats"] >= 0.75
+        expr_m = 1.0 if (sustained and 64 not in ccs) else 0.0
+        parts.append((expr_m, 0.2))
+        if expr_m:
+            reasons.append("sustained chords with no CC64 (sustain pedal)")
+    score = round(100 * sum(m * w for m, w in parts) / sum(w for _, w in parts))
+    out["mechanical_score"] = score
+    if vel_m >= 0.6:
+        reasons.append(f"velocity is almost flat (stdev {sd_v:.1f}, {100 * top_share:.0f}% of notes share one value)")
+    if tim_m >= 0.6:
+        reasons.append(f"{100 * on_grid:.0f}% of the notes sit exactly on the 1/16 grid")
+    if dur_m >= 1.0:
+        reasons.append("every note has nearly the same length")
+    human = []
+    if vel_m <= 0.25:
+        human.append(f"velocity already varies (stdev {sd_v:.1f})")
+    if tim_m <= 0.3:
+        human.append(f"timing is off the grid ({100 * on_grid:.0f}% on grid): played by hand")
+    if score >= 60:
+        rec = "humanize"
+    elif score >= 35:
+        rec = "partial"
+    else:
+        rec = "leave"
+        reasons = human or ["it already sounds played"]
+    if rec != "leave" and human:
+        reasons.append("already human in: " + "; ".join(human))
+    out["recommendation"] = rec
+    out["reasons"] = reasons
+    if rec in ("humanize", "partial"):
+        if style:
+            out["suggested_call"] = (f"humanize_midi_track(source='{name}', style='{style}', intensity="
+                                     f"{0.6 if rec == 'humanize' else 0.35}, keep_existing_cc=True, dry_run=True)")
+        else:
+            out["suggested_call"] = ("no humanize style for this family yet: use edit_midi_notes (velocity curve, "
+                                     "micro-timing, cc_curve) by hand")
+    return out
+
+
+def audit_smf(smf: Dict[str, Any], min_notes: int = 8) -> Dict[str, Any]:
+    tm = smf["_timemap"]
+    rows = [audit_track(t, tm, min_notes) for t in smf["tracks"]]
+    order = {"humanize": 0, "partial": 1, "leave": 2, "skip": 3}
+    rows.sort(key=lambda r: (order[r["recommendation"]], -r.get("mechanical_score", 0)))
+    count = {k: sum(1 for r in rows if r["recommendation"] == k) for k in order}
+    return {"summary": count, "tracks": rows}

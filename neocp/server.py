@@ -3384,6 +3384,19 @@ def _routing_of(b: CubaseBridge, track: Any) -> Tuple[Dict[str, Any], int]:
 
 
 @tool
+def audit_midi_file(path: Optional[str] = None, min_notes: int = 8) -> Dict[str, Any]:
+    """READ ONLY. Is it worth humanizing each MIDI track? Reads the whole exported .mid (default: newest in the NeoCP
+    midi folder), guesses the instrument family from each TRACK NAME (keys / brass / sax / woodwind / strings / bass /
+    guitar / drums / percussion / voice / synth), measures how mechanical the part is (velocity spread, share of notes
+    exactly on the grid, note-length variation, missing CC11/CC1/CC64) and returns per track a mechanical_score
+    0-100 and a recommendation: humanize (do it), partial (only some aspects), leave (already sounds played) or skip
+    (too few notes; drums/percussion are never humanized), with the reasons and a ready-to-run humanize_midi_track
+    call. Parts that are already human are left alone on purpose."""
+    smf = _load_smf(path)
+    return {**_kind_of_note(smf), **ME.audit_smf(smf, min_notes)}
+
+
+@tool
 def midi_routing(track: Union[int, str]) -> Dict[str, Any]:
     """READ ONLY. MIDI routing of a MIDI or instrument track: MIDI channel, MIDI input, MIDI output (instrument or
     external device) and output channel, as Cubase displays them, plus the object ids. Use copy_midi_routing to put
@@ -3427,7 +3440,7 @@ def _midi_deliver(tool_name: str, smf: Dict[str, Any], track: Dict[str, Any], na
                   routing_target: Optional[Any] = None) -> Dict[str, Any]:
     """Write the new .mid. With dry_run=False also asks Cubase to import it and records the step in the journal."""
     safe = re.sub(r"[^\w .-]", "", name).strip().replace(" ", "_") or "pista"
-    path = _midi_dir() / f"{safe}_{suffix}.mid"
+    path = _midi_dir() / (f"{safe}.mid" if safe.lower().endswith(suffix) else f"{safe}_{suffix}.mid")
     new = {**track, "name": name}
     ME.write_smf(str(path), [new], smf["ppq"], smf["tempos"], smf["time_signatures"])
     out: Dict[str, Any] = {"dry_run": dry_run, "file": str(path), "new_track_name": name, "report": report,

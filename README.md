@@ -36,7 +36,7 @@ Este proyecto parte del análisis de los servidores existentes: [hedidjs/cubase-
 | Mezcla en bucle cerrado | ✗ | ✗ | **✓ escucha → ajusta faders/EQ → vuelve a escuchar** |
 | Automatización (curvas, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volumen, pan, envíos, quick controls, cualquier parámetro de plug-in** |
 | Cargar instrumento o efecto por nombre | ✗ | ✓ | **✓ "pon un Retrologue", "añade una reverb" (Cubase 15)** |
-| Herramientas MCP | 13 | ~20 | **127, más recursos y prompts** |
+| Herramientas MCP | 13 | ~20 | **128, más recursos y prompts** |
 | Tests | ✗ | parciales | **Extremo a extremo: el script real corre en un simulador de Cubase** |
 
 ## Arquitectura
@@ -161,7 +161,7 @@ Después pregunta a Claude: *"¿qué hay en mi proyecto de Cubase?"*
 
 NeoCP no puede darse permisos a sí mismo (los guarda y aplica tu cliente, y los concedes tú), pero sí declara qué hace cada herramienta con las anotaciones estándar de MCP: **solo lectura**, **escritura** (se puede deshacer con `undo`) o **destructiva** (borra o sobrescribe: `undo`, `write_automation`, `clear_automation`, `remove_plugin`, `track_operation`, `execute_command`, `project_action`). En Claude Desktop, abre *Ajustes → Conectores → NeoCP* y deja el grupo de solo lectura en *Permitir siempre*; las de escritura y las destructivas pueden seguir pidiendo aprobación. La lista completa está en `neocp/permissions.py`.
 
-## Herramientas (127)
+## Herramientas (128)
 
 **Conexión y sesión**: `connection_status`, `reconnect`, `get_session_info`, `review_project` (revisión instantánea: solos olvidados, pistas armadas, faders altos o sin equilibrar, todo al centro, sin envíos…), `list_tracks`, `get_track_info`, `get_selected_track_info`, `doctor` (diagnóstico de la instalación), `diagnose_performance` (por qué va a tirones la reproducción), `plugin_profiles` (qué plugins sabe pasar a dB/Hz/ms), `frozen_tracks` (qué pistas están congeladas) y `unfreeze_track` (descongela una, con confirmación en Cubase)
 
@@ -179,7 +179,7 @@ NeoCP no puede darse permisos a sí mismo (los guarda y aplica tu cliente, y los
 
 **Música**: `music_theory`, `generate_chord_progression`, `generate_drum_pattern`, `generate_bassline`, `generate_arpeggio`, `generate_melody`, `transform_notes`, `export_midi_file`, `play_notes`, `stop_notes`, `record_notes_to_track`, `create_song_sketch`
 
-**MIDI de partes existentes (leer, analizar, humanizar)**: `request_midi_export`, `read_midi_part`, `analyze_midi_file`, `midi_routing`, `copy_midi_routing`, `humanize_midi_track`, `edit_midi_notes`, `create_midi_track_from_notes` (ver [Partes MIDI](#partes-midi-leer-editar-y-humanizar))
+**MIDI de partes existentes (leer, analizar, humanizar)**: `request_midi_export`, `audit_midi_file`, `read_midi_part`, `analyze_midi_file`, `midi_routing`, `copy_midi_routing`, `humanize_midi_track`, `edit_midi_notes`, `create_midi_track_from_notes` (ver [Partes MIDI](#partes-midi-leer-editar-y-humanizar))
 
 **Escuchar**: `listen_to_cubase`, `measure_song_loudness` (toda la canción), `activity_map` (en qué compases suena cada pista), `listen_to_channel`, `meter_window` (pico retenido por canal), `system_load`, `performance_probe`, `get_tempo_map` (compases con cambios de tempo), `project_state_check` (mute/solo/salida de todo el proyecto), `journal_history` y `undo` (diario de cambios y deshacer), `mix_snapshot` y `compare_mix_snapshots` (fotos de la mezcla), `ab_prepare` (comparación A/B con volumen igualado y panel en el navegador), `analyze_vocal_consistency` (consistencia de una voz frase a frase y propuesta de volumen), `listen_to_meters`, `listen`, `list_audio_inputs`, `analyze_audio_file`, `compare_to_reference`, `transcribe_audio`
 
@@ -204,7 +204,8 @@ Recursos: `neocp://commands` y `neocp://drum-map`. Prompt: `produce_track`.
 La API de Cubase (MIDI Remote + DirectAccess) **no expone el contenido de las partes** ni el número de pista de la lista de pistas. Lo que sí funciona es pasar por archivos `.mid`, y NeoCP lo organiza así (la pista original **nunca** se toca ni se borra):
 
 1. `request_midi_export` lanza *Archivo > Exportar > Archivo MIDI*. Cubase abre un diálogo: **tú pulsas Guardar** (carpeta `Documentos\NeoCP\midi`).
-2. `read_midi_part(track="RHODES", from_bar=1, to_bar=8)` devuelve notas (altura, inicio en ticks y compás/tiempo, duración, velocity, canal) y controladores (CC1, CC11, CC64, pitch bend, aftertouch). `analyze_midi_file` da estadísticas: histograma de velocity, desviación respecto a la rejilla en ticks, duraciones, solapes, CC usados, rango de notas.
+2. **`audit_midi_file`** recorre todas las pistas del `.mid`, deduce el instrumento por el nombre (teclas, metal, saxo, cuerdas, bajo, batería...), mide lo mecánica que es cada parte (spread de velocity, % de notas clavadas en la rejilla, variación de duraciones, falta de CC11/CC1/CC64) y recomienda `humanize`, `partial`, `leave` (ya suena tocada) o `skip`, con los motivos y la llamada lista. Las partes que ya suenan humanas se dejan en paz.
+   `read_midi_part(track="RHODES", from_bar=1, to_bar=8)` devuelve notas (altura, inicio en ticks y compás/tiempo, duración, velocity, canal) y controladores (CC1, CC11, CC64, pitch bend, aftertouch). `analyze_midi_file` da estadísticas: histograma de velocity, desviación respecto a la rejilla en ticks, duraciones, solapes, CC usados, rango de notas.
 3. `midi_routing(track)` lee canal, entrada y salida MIDI de una pista MIDI o de instrumento; `copy_midi_routing(origen, destino)` los copia a otra pista (con `dry_run`, releído y deshacible con `undo`). Articulaciones y keyswitches no están en la API.
 4. `humanize_midi_track(origen, style, intensity, seed, dry_run)`: estilos `rhodes` (teclas: velocity por frase y acento, micro-desfases y arpegiado de acordes, duraciones naturales, pedal CC64 que se levanta en los cambios de acorde) y `brass`/`viento metal`, `sax`/`saxo` (CC11 y CC1 con forma por frase, variación de velocity de ataque, legato entre notas ligadas, micro-timing, respiraciones). `intensity` 0–1; el mismo `seed` da siempre el mismo resultado; todo en rangos MIDI válidos. `edit_midi_notes` hace ediciones sueltas (velocity por tramos o curva, micro-timing ± ticks, duraciones y legato, curvas de CC: rampa, LFO, puntos) y `create_midi_track_from_notes` crea una pista desde una lista de notas.
 5. Con `dry_run=True` (por defecto) solo se escribe el `.mid` nuevo y un informe. Con `dry_run=False` NeoCP lanza *Importar archivo MIDI* (**tú eliges el archivo y pulsas Abrir**, con la importación de tempo desactivada) y lo anota en `journal_history`. Después, `copy_midi_routing` deja la pista nueva con la misma salida y canal que la original. El tempo y el compás del archivo se conservan, así que la parte queda en la misma posición.

@@ -11,12 +11,13 @@ The installer needs no admin rights and no pre-installed Python. Full guide (Spa
 
 ## New in 1.5.0 (probado en un Cubase 16 real con un proyecto de 251 canales)
 
-Resumen: NeoCP ahora **se diagnostica solo** (`neocp doctor`), **sabe qué pistas están congeladas** y las descongela, **busca por qué va a tirones** la reproducción, **declara qué hace cada herramienta** para pedir menos permisos, **deshace** lo que escribe, compara A/B a ciegas, mide la consistencia de la voz, amplía sus unidades reales con perfiles propios y **ya no salta marcadores**. También **restaura una foto de la mezcla** (`restore_snapshot`, primero enseña qué cambiaría), **resume la sesión** (`session_summary`) y **aprende las unidades reales de un plugin nuevo** (`learn_parameter_scale`). 127 herramientas.
+Resumen: NeoCP ahora **se diagnostica solo** (`neocp doctor`), **sabe qué pistas están congeladas** y las descongela, **busca por qué va a tirones** la reproducción, **declara qué hace cada herramienta** para pedir menos permisos, **deshace** lo que escribe, compara A/B a ciegas, mide la consistencia de la voz, amplía sus unidades reales con perfiles propios y **ya no salta marcadores**. También **restaura una foto de la mezcla** (`restore_snapshot`, primero enseña qué cambiaría), **resume la sesión** (`session_summary`) y **aprende las unidades reales de un plugin nuevo** (`learn_parameter_scale`). 128 herramientas.
 
 **Al actualizar:** el script de Cubase cambia de versión (1.5.0). Ejecuta `neocp-install`, pulsa **Reload Scripts** en el MIDI Remote Manager de Cubase y reinicia Claude Desktop; `neocp doctor` te dirá si el script cargado no coincide.
 
 
 ### Partes MIDI: leer, analizar, humanizar y copiar el enrutado (solo servidor)
+* **`audit_midi_file`** (lectura): deduce la familia de instrumento por el nombre de cada pista y puntúa lo mecánica que es (0-100); recomienda humanizar, retocar solo algo o dejarla (una parte tocada a mano, como un Rhodes con velocity variada y fuera de rejilla, se deja). Percusión y batería nunca se humanizan.
 * **`request_midi_export`, `read_midi_part`, `analyze_midi_file`** (lectura): Cubase no deja leer las partes por API, así que se exporta el MIDI (un diálogo de Cubase, tú pulsas Guardar) y se lee el `.mid`: notas con ticks y compás/tiempo, controladores, pitch bend, aftertouch y estadísticas (velocity, rejilla, duraciones, solapes, CC).
 * **`humanize_midi_track`** (estilos `rhodes`, `brass`/`viento metal`, `sax`/`saxo`) y **`edit_midi_notes`**: generan una versión nueva en un `.mid` (con el tempo del proyecto) y un informe; `dry_run=True` por defecto; con `dry_run=False` lanzan *Importar archivo MIDI* (tú pulsas Abrir). La pista original nunca se modifica. Mismo `seed` = mismo resultado. **`create_midi_track_from_notes`** crea una pista desde una lista de notas y CC.
 * **`midi_routing`** y **`copy_midi_routing`**: canal, entrada y salida MIDI de una pista MIDI/instrumento y copia a otra pista (con `dry_run`, verificada y deshacible).
@@ -169,7 +170,7 @@ Resumen: NeoCP ahora **se diagnostica solo** (`neocp doctor`), **sabe qué pista
 * **Automation writing** (`write_automation`): ramps, fades, LFO, sidechain-style ducking, swells, trance gates and breakpoints on volume, pan, mute, sends, quick controls, instrument parameters or any plug-in parameter. It is performed in real time with Auto-Latch and the track is left in Read mode.
 * **Instruments and effects by name** (Cubase 15+): `load_instrument`, `load_effect`, `create_instrument_track`, `search_plugins`, `list_plugin_slots`.
 
-## What's inside (127 tools)
+## What's inside (128 tools)
 * Live, two-way control through a MIDI Remote script: transport, tempo, locators, a 32-channel mixer with real dB values, sends, EQ, pre-filter, strip modules, inserts, instrument, quick controls and Control Room.
 * All 1454 Cubase key commands, with search.
 * DirectAccess (Cubase 13.0.50+): read and set any plug-in parameter by name. Load plug-ins on Cubase 15+.
