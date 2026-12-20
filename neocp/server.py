@@ -22,6 +22,7 @@ except ImportError:  # mcp 1.x
 
 from . import __version__
 from . import music as M
+from . import midiedit as ME
 from .bridge import CubaseBridge, CubaseError, CubaseTimeout, SETUP_HINT, _parse_number
 from . import refs as R
 from . import tempo as TM
@@ -574,6 +575,17 @@ def get_session_info() -> Dict[str, Any]:
     }
 
 
+_KINDS = {"audiochannel": "audio", "midichannel": "midi", "synth": "instrument", "groupchannel": "group",
+          "fxchannel": "fx", "outputchannel": "output", "inputchannel": "input", "samplertrack": "sampler"}
+
+
+def _track_kind(dtype: Optional[str]) -> Optional[str]:
+    """midi / instrument / audio / group / fx from the DirectAccess channel type."""
+    if not dtype:
+        return None
+    return _KINDS.get(str(dtype).lower(), str(dtype).lower())
+
+
 @tool
 def list_tracks(page: int = 0) -> Dict[str, Any]:
     """List tracks (name, index, color). Projects with more tracks than the bank size are paged: page 0 = tracks
@@ -588,8 +600,15 @@ def list_tracks(page: int = 0) -> Dict[str, Any]:
     else:
         b.settle_bank()
     lo, hi = reached * size, (reached + 1) * size
-    tracks = [t for t in b.bank_channels() if lo <= t["index"] < hi]
-    out: Dict[str, Any] = {"page": page, "reached_page": reached, "bank_size": size, "tracks": tracks}
+    tracks = []
+    for t in b.bank_channels():
+        if lo <= t["index"] < hi:
+            dtype = b.channel_type(t["index"])
+            tracks.append({**t, "mixer_index": t["index"], "type": dtype, "kind": _track_kind(dtype)})
+    out: Dict[str, Any] = {"page": page, "reached_page": reached, "bank_size": size, "tracks": tracks,
+                           "index_note": ("`index` and `mixer_index` are the position in Cubase's MIXER (the 32-track "
+                                          "bank). The number shown in the project's track list is not exposed by "
+                                          "Cubase's API; address tracks by exact name or by mixer index.")}
     if reached != page:
         out["warning"] = f"page {page} does not exist: the last page is {reached} (showing it)."
     return out
@@ -602,6 +621,10 @@ def get_track_info(track: TrackRef) -> Dict[str, Any]:
     idx = _resolve_track(b, track)
     pre = b.track_prefix(idx)
     d = _channel_summary(b, pre, idx)
+    dtype = b.channel_type(idx)
+    d["mixer_index"] = idx
+    d["type"] = dtype
+    d["kind"] = _track_kind(dtype)
     d["sends"] = _sends(b, pre)
     d["editor_open"] = _flag(b, f"{pre}.editor")
     d["instrument_open"] = _flag(b, f"{pre}.instrument")
@@ -3221,6 +3244,296 @@ def project_state_check(names: Optional[List[str]] = None, types: Optional[List[
     return out
 
 
+# ============================================================ MIDI parts: read, analyze, edit, humanize (through .mid files)
+# Cubase's scripting API (MIDI Remote + DirectAccess) does not expose the contents of parts. The way that works is a
+# file: Cubase exports the project to .mid (File > Export > MIDI File), NeoCP reads / edits / humanizes it and writes a
+# NEW .mid that Cubase imports as a new track (File > Import > MIDI File). The original track is never touched.
+# Cubase opens a file dialog for the export and the import: those two clicks are the user's.
+
+_MIDI_TAGS = {4006: "channel", 4007: "input", 4008: "output", 4054: "output_group_channel", 4001: "midi_thru",
+              4002: "record"}
+
+
+def _midi_dir() -> Path:
+    d = _export_dir() / "midi"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _smf_path(path: Optional[str]) -> Path:
+    """The given .mid, or the newest one in the NeoCP midi folder (where Cubase's export should be saved)."""
+    if path:
+        p = Path(os.path.expanduser(str(path)))
+        if not p.is_absolute() and not p.exists():
+            p = _midi_dir() / p.name
+        if not p.exists():
+            raise FileNotFoundError(str(p))
+        return p
+    files = sorted(_midi_dir().glob("*.mid"), key=lambda f: f.stat().st_mtime, reverse=True)
+    files = [f for f in files if not f.stem.endswith(("_humanizado", "_editado", "_nuevo"))] or files
+    if not files:
+        raise CubaseError(f"no .mid found in {_midi_dir()}. Export the project from Cubase first: call "
+                          "request_midi_export, then click Save in the dialog that opens (save it in that folder), "
+                          "or pass path= to an existing .mid.")
+    return files[0]
+
+
+def _load_smf(path: Optional[str]) -> Dict[str, Any]:
+    p = _smf_path(path)
+    smf = ME.read_smf(str(p))
+    smf["path"] = str(p)
+    return smf
+
+
+def _kind_of_note(smf: Dict[str, Any]) -> Dict[str, Any]:
+    return {"file": smf["path"], "ppq": smf["ppq"],
+            "tempo_changes": len(smf["tempos"]), "first_tempo_bpm": smf["tempos"][0][1],
+            "time_signature": "%d/%d" % smf["time_signatures"][0][1:]}
+
+
+@tool
+def request_midi_export(filename: str = "proyecto.mid") -> Dict[str, Any]:
+    """Ask Cubase to export the MIDI of the project (File > Export > MIDI File) so read_midi_part / analyze_midi_file /
+    humanize_midi_track can read the parts. Cubase's API cannot read part contents, so a .mid file is the way in.
+    Cubase opens a Save dialog: the person must click Save (save it in the folder returned in `save_in`, and keep
+    "Export Locators" / "Export Inspector" settings as they are). Select first the MIDI/instrument tracks you want if
+    the dialog offers it. The file name is only a suggestion: any .mid in that folder is found afterwards."""
+    b = bridge()
+    r = execute_command.__wrapped__("File", "Export MIDI File")
+    if "error" in r:
+        return r
+    return {**r, "save_in": str(_midi_dir()), "suggested_name": Path(filename).name,
+            "next": "Click Save in the Cubase dialog, then call read_midi_part(track=...)."}
+
+
+@tool
+def read_midi_part(track: Union[int, str], path: Optional[str] = None, from_bar: Optional[float] = None,
+                   to_bar: Optional[float] = None, include_seconds: bool = False,
+                   max_notes: int = 1500) -> Dict[str, Any]:
+    """READ ONLY. Notes and controllers of a MIDI/instrument track, read from the .mid exported by Cubase (see
+    request_midi_export; without `path` the newest .mid of the NeoCP midi folder is used). track: exact name (case and
+    spaces ignored) or the track's number inside the .mid. from_bar / to_bar (1-based, to_bar included) limit the range.
+    Output: notes {pitch, name, start_tick, bar, beat, duration_ticks, duration_beats, velocity, channel} and
+    controllers {cc, value, tick, bar, beat, channel} (CC1 modulation, CC11 expression, CC64 sustain, others), plus
+    pitchbend and aftertouch, tempo/ppq of the file and a statistical summary. Ticks are absolute from the start of
+    the project (ppq per beat in `ppq`)."""
+    smf = _load_smf(path)
+    tm = smf["_timemap"]
+    tr = ME.filter_bars(ME.pick_track(smf, track), tm, from_bar, to_bar)
+    view = ME.describe_event_times(tr, tm, include_seconds)
+    out = {**_kind_of_note(smf), "track": view["name"], "track_number_in_file": view["index"], "channels": view["channels"],
+           "program": view["program"], "range_bars": [from_bar, to_bar], "summary": ME.analyze_track(tr, tm)}
+    n = len(view["notes"])
+    out["notes"] = view["notes"][:max(1, int(max_notes))]
+    if n > len(out["notes"]):
+        out["notes_truncated"] = f"{len(out['notes'])} of {n} notes: narrow from_bar/to_bar to see the rest"
+    out["controllers"] = view["controllers"][:4000]
+    out["pitchbend"] = view["pitchbend"][:1000]
+    out["aftertouch"] = view["aftertouch"][:1000]
+    return out
+
+
+@tool
+def analyze_midi_file(path: Optional[str] = None, track: Optional[Union[int, str]] = None, grid: int = 16,
+                      from_bar: Optional[float] = None, to_bar: Optional[float] = None) -> Dict[str, Any]:
+    """READ ONLY. Statistics of a .mid (default: newest in the NeoCP midi folder), per track or for one `track`: note
+    count, pitch range, velocity min/max/mean/stdev and an 8-bucket histogram, timing deviation against the grid
+    (grid = divisions per whole note, 16 = sixteenth notes) in ticks, durations, same-pitch overlaps, polyphony and
+    which CCs are used. Use it to see how mechanical a part is before humanizing it."""
+    smf = _load_smf(path)
+    tm = smf["_timemap"]
+    tracks = [ME.pick_track(smf, track)] if track is not None else smf["tracks"]
+    return {**_kind_of_note(smf),
+            "tracks": [ME.analyze_track(ME.filter_bars(t, tm, from_bar, to_bar), tm, grid) | {"track_number_in_file": t["index"]}
+                       for t in tracks]}
+
+
+def _routing_of(b: CubaseBridge, track: Any) -> Tuple[Dict[str, Any], int]:
+    ch = R.resolve_channel(b, track)
+    oid, typ = ch["id"], str(ch.get("type") or "")
+    midi_id = oid if "midichannel" in typ.lower() else None
+    if midi_id is None:
+        try:
+            tree = b.request("da_tree", root="mixconsole", object_id=oid, depth=1, max_nodes=40, timeout=10)
+        except CubaseError:
+            tree = {}
+        for kid in tree.get("kids") or []:
+            if "midi" in str(kid.get("type") or "").lower():
+                midi_id = kid.get("id")
+                break
+    if midi_id is None:
+        raise CubaseError(f"'{ch.get('title') or track}' has no MIDI channel ({typ or 'unknown type'}): "
+                          "only MIDI and instrument tracks have MIDI routing")
+    res = b.request("da_params", root="mixconsole", object_id=midi_id, limit=200, timeout=15)
+    found: Dict[str, Any] = {}
+    for p in res.get("params") or []:
+        name = _MIDI_TAGS.get(p.get("tag"))
+        if name:
+            found[name] = {"tag": p.get("tag"), "title": p.get("title"), "display": p.get("display"),
+                           "value": p.get("value")}
+    out = {"track": ch.get("title"), "type": typ or None, "kind": _track_kind(typ), "channel_object_id": oid,
+           "midi_channel_object_id": midi_id,
+           "midi_channel": (found.get("channel") or {}).get("display"),
+           "input": (found.get("input") or {}).get("display"),
+           "output": (found.get("output") or {}).get("display"),
+           "output_group_channel": (found.get("output_group_channel") or {}).get("display"),
+           "parameters": found,
+           "not_available": ("Articulations / keyswitches and the instrument's own settings are not exposed by "
+                             "Cubase's API: set them on the new track by hand (or use the Expression Map).")}
+    return out, midi_id
+
+
+@tool
+def midi_routing(track: Union[int, str]) -> Dict[str, Any]:
+    """READ ONLY. MIDI routing of a MIDI or instrument track: MIDI channel, MIDI input, MIDI output (instrument or
+    external device) and output channel, as Cubase displays them, plus the object ids. Use copy_midi_routing to put
+    the same routing on another track."""
+    out, _ = _routing_of(bridge(), track)
+    return out
+
+
+@tool
+def copy_midi_routing(source: Union[int, str], target: Union[int, str], dry_run: bool = False) -> Dict[str, Any]:
+    """Give `target` the same MIDI channel, input and output as `source` (e.g. the new humanized track gets the
+    routing of the original). Each value is re-read to check it. Undoable (undo / journal_history). The source is only
+    read. dry_run=True shows what would change."""
+    b = bridge()
+    src, _ = _routing_of(b, source)
+    dst, dst_id = _routing_of(b, target)
+    if src["midi_channel_object_id"] == dst["midi_channel_object_id"]:
+        raise ValueError("source and target are the same track")
+    plan, done, warnings = [], [], []
+    for key in ("channel", "input", "output"):
+        want = (src["parameters"].get(key) or {}).get("display")
+        tag = (dst["parameters"].get(key) or {}).get("tag")
+        have = (dst["parameters"].get(key) or {}).get("display")
+        if want is None or tag is None:
+            warnings.append(f"{key}: not available on one of the tracks")
+            continue
+        plan.append({"parameter": key, "from": have, "to": want})
+        if dry_run or want == have:
+            continue
+        b.request("da_set", root="mixconsole", object_id=dst_id, tag=tag, display=str(want), timeout=10)
+        now = b.request("da_get", root="mixconsole", object_id=dst_id, tag=tag, timeout=5).get("display")
+        done.append({"parameter": key, "now": now})
+        if str(now) != str(want):
+            warnings.append(f"{key}: asked for '{want}' but Cubase shows '{now}'")
+    return {"source": src["track"], "target": dst["track"], "dry_run": dry_run, "plan": plan, "applied": done,
+            "warnings": warnings}
+
+
+def _midi_deliver(tool_name: str, smf: Dict[str, Any], track: Dict[str, Any], name: str, dry_run: bool,
+                  suffix: str, report: Dict[str, Any], routing_source: Optional[Any] = None,
+                  routing_target: Optional[Any] = None) -> Dict[str, Any]:
+    """Write the new .mid. With dry_run=False also asks Cubase to import it and records the step in the journal."""
+    safe = re.sub(r"[^\w .-]", "", name).strip().replace(" ", "_") or "pista"
+    path = _midi_dir() / f"{safe}_{suffix}.mid"
+    new = {**track, "name": name}
+    ME.write_smf(str(path), [new], smf["ppq"], smf["tempos"], smf["time_signatures"])
+    out: Dict[str, Any] = {"dry_run": dry_run, "file": str(path), "new_track_name": name, "report": report,
+                           "original_untouched": True}
+    if dry_run:
+        out["note"] = ("dry_run: only the .mid and the report were written. Run again with dry_run=False to import it "
+                       "as a new track.")
+        return out
+    b = bridge()
+    r = execute_command.__wrapped__("File", "Import MIDI File")
+    if "error" in r:
+        out["import_error"] = r["error"]
+        return out
+    j = b.journal
+    if j is not None and j.active():
+        j.record("midi_import", {"key": f"midi_import:{path.name}"}, {"value": 0}, {"value": 1, "display": path.name},
+                 {"tool": tool_name, "parameter": "imported MIDI track", "object_title": name, "file": str(path)})
+    out["next_steps"] = [f"In the Cubase dialog choose {path}, make sure 'Import Tempo' / tempo track options are OFF, "
+                         "and import it to a new track.",
+                         "The original track was not touched. To remove the result use Cubase's Edit > Undo "
+                         "(NeoCP's undo cannot delete imported tracks)."]
+    if routing_source is not None:
+        out["routing"] = (f"When the new track '{name}' exists, call copy_midi_routing(source="
+                          f"{json.dumps(routing_source)}, target={json.dumps(routing_target or name)}).")
+    return out
+
+
+def _source_track(track: Any, path: Optional[str], from_bar: Optional[float], to_bar: Optional[float]):
+    smf = _load_smf(path)
+    tm = smf["_timemap"]
+    full = ME.pick_track(smf, track)
+    return smf, tm, full, ME.filter_bars(full, tm, from_bar, to_bar)
+
+
+@tool
+def humanize_midi_track(source: Union[int, str], style: str = "rhodes", intensity: float = 0.5, seed: int = 1,
+                        dry_run: bool = True, from_bar: Optional[float] = None, to_bar: Optional[float] = None,
+                        path: Optional[str] = None, new_name: Optional[str] = None,
+                        keep_existing_cc: bool = True) -> Dict[str, Any]:
+    """Make a more natural version of a MIDI track as a NEW track; the original is never modified. Works on the .mid
+    exported from Cubase (request_midi_export). style: 'rhodes' (keys: velocity by phrase and accent, chord micro-offsets /
+    rolls, natural durations, sustain CC64 lifted at chord changes), 'brass' / 'viento metal', 'sax' / 'saxo' (CC11
+    expression and CC1 vibrato shaped per phrase, attack velocity variation, legato between tied notes, micro-timing,
+    breaths between phrases). intensity 0-1, seed makes it reproducible (same seed = same result). keep_existing_cc
+    leaves controllers the part already has. dry_run=True (default) writes only the .mid and a report (counts, mean timing
+    shift in ticks, velocity changes, CC events added). dry_run=False also asks Cubase to import it (File > Import MIDI
+    File: the person clicks Open) and records it in the journal; then call copy_midi_routing to give the new track
+    the original's MIDI output/channel. from_bar/to_bar humanize only a range."""
+    smf, tm, full, part = _source_track(source, path, from_bar, to_bar)
+    res = ME.humanize_track(part, tm, style, intensity, seed, keep_existing_cc)
+    name = new_name or f"{full['name'] or 'MIDI'} humanizado"
+    rep = {**res["report"], "source_track": full["name"], "range_bars": [from_bar, to_bar]}
+    return _midi_deliver("humanize_midi_track", smf, res["track"], name, dry_run, "humanizado", rep, source, name)
+
+
+@tool
+def edit_midi_notes(source: Union[int, str], edits: List[Dict[str, Any]], dry_run: bool = True,
+                    from_bar: Optional[float] = None, to_bar: Optional[float] = None, path: Optional[str] = None,
+                    new_name: Optional[str] = None, seed: int = 1) -> Dict[str, Any]:
+    """Edit the notes / controllers of a MIDI track into a NEW track (the original is never modified). edits is a list
+    applied in order, each with `op`: velocity {mode: scale|add|set|curve, amount | points:[[bar,vel],...], from_bar,
+    to_bar}; timing {ticks: fixed shift (+ later, - earlier), random_ticks: gaussian sigma}; length {mode:
+    scale|set|legato|gap, value}; cc_curve {cc, shape: ramp|lfo|points, start, end | center, depth, period_beats |
+    points:[[bar,value],...], from_bar, to_bar, step_ticks, replace}. Same delivery as humanize_midi_track
+    (dry_run writes the .mid + report; dry_run=False asks Cubase to import it)."""
+    smf, tm, full, part = _source_track(source, path, from_bar, to_bar)
+    res = ME.apply_edits(part, tm, edits, seed)
+    name = new_name or f"{full['name'] or 'MIDI'} editado"
+    rep = {"source_track": full["name"], "edits": res["log"], "output_notes": len(res["track"]["notes"]),
+           "range_bars": [from_bar, to_bar]}
+    return _midi_deliver("edit_midi_notes", smf, res["track"], name, dry_run, "editado", rep, source, name)
+
+
+@tool
+def create_midi_track_from_notes(notes: List[Dict[str, Any]], name: str = "NeoCP MIDI", channel: int = 1,
+                                 controllers: Optional[List[Dict[str, Any]]] = None, tempo: Optional[float] = None,
+                                 time_signature: str = "4/4", dry_run: bool = True,
+                                 copy_routing_from: Optional[Union[int, str]] = None) -> Dict[str, Any]:
+    """Write a MIDI track from a note list into a new .mid and (dry_run=False) ask Cubase to import it as a new track.
+    notes: [{pitch, start_beat (0 = bar 1), duration_beats, velocity}] (or music-library style start/duration);
+    controllers: [{cc, value, beat}]. Nothing existing is touched. copy_routing_from: name of a track whose MIDI
+    routing the new track should get (call copy_midi_routing once it exists)."""
+    ppq = 480
+    if tempo is None:
+        try:
+            tempo = float(bridge().transport.get("tempo") or 120)
+        except CubaseError:
+            tempo = 120.0
+    num, den = (int(x) for x in time_signature.split("/"))
+    tn = []
+    for n in notes:
+        st = n.get("start_beat", n.get("start", 0.0))
+        du = n.get("duration_beats", n.get("duration", 1.0))
+        tn.append({"pitch": int(n["pitch"]), "start_tick": int(round(float(st) * ppq)),
+                   "duration_ticks": max(1, int(round(float(du) * ppq))), "velocity": int(n.get("velocity", 90)),
+                   "channel": int(channel)})
+    ccs = [{"tick": int(round(float(c.get("beat", 0.0)) * ppq)), "cc": int(c["cc"]), "value": int(c["value"]),
+            "channel": int(channel)} for c in (controllers or [])]
+    tm = ME.TimeMap(ppq, [(0, tempo)], [(0, num, den)])
+    track = ME.sanitize({"name": name, "channels": [int(channel)], "notes": tn, "controllers": ccs, "pitchbend": [],
+                         "aftertouch": []}, tm)
+    smf = {"ppq": ppq, "tempos": [(0, tempo)], "time_signatures": [(0, num, den)]}
+    rep = {"notes": len(track["notes"]), "controller_events": len(track["controllers"]), "tempo": tempo}
+    return _midi_deliver("create_midi_track_from_notes", smf, track, name, dry_run, "nuevo", rep, copy_routing_from, name)
+
+
 # ============================================================ change journal, undo, mix snapshots
 
 def _step_view(st: Dict[str, Any], detail: int = 6) -> Dict[str, Any]:
@@ -3247,6 +3560,9 @@ def journal_history(limit: int = 10, include_undone: bool = False) -> Dict[str, 
 
 def _restore_write(b: CubaseBridge, e: Dict[str, Any]) -> Dict[str, Any]:
     """Put back the 'before' value of one journal entry; finds the object again if Cubase renumbered it."""
+    if e.get("kind") == "midi_import":
+        raise CubaseError("an imported MIDI track cannot be removed by NeoCP: use Cubase's Edit > Undo or delete the new "
+                          "track. The original track was never changed.")
     before = e.get("before") or {}
     if before.get("value") is None:
         raise CubaseError("the value before the change is unknown")
